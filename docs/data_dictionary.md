@@ -140,6 +140,22 @@ Built by `pipeline/04_ets.py`. Kaggle setup (train through 2016-04-24, horizons 
 - Series with no sales in the training window are constant; AutoETS fits a flat level (`ETS(A,N,N)`) to them without a model search.
 - Aggregate M5 levels are scored bottom-up (sums of these item-store forecasts).
 
+### 4.1c Forecasts: `data/forecasts/lgbm_kaggle.parquet`
+
+Built by `pipeline/05_lightgbm.py`. Kaggle setup. One LightGBM model per store (tweedie objective), trained on all items of the store, training rows 2013-04-25 → 2016-04-24. Direct (non-recursive): every sales feature is at least 28 days old, so one model covers horizons 1–28. Sales after 2016-04-24 are blanked before features are built (leakage guard). Number of trees chosen by early stopping on 2016-03-28 → 2016-04-24, then refit on all training rows. Columns: `train_end`, `target_date`, `lead_days`, `id`, `store_id`, `forecast` (DOUBLE, always positive).
+
+Also written: `data/models/lgbm_<store>.txt` (trained models) and `data/metrics/lgbm_feature_importance.parquet` (`store_id`, `model`, `feature`, `gain`). The feature list and parameters are in the script's docstring. Sales features are named relative to the model's minimum lag L (`lag_0w` = L days back, `lag_1w` = L + 7, …; rolling windows end L days back). The first `lgbm_kaggle` run used absolute names (`lag_28` … `lag_56`); the features themselves are identical.
+
+**Weekly mode** (`--weekly`) → `lgbm_weekly_kaggle.parquet`: four models per store, one per forecast week. The week-*k* model uses minimum lag 7*k* and forecasts horizons 7*k*−6 … 7*k*, so week 1 can use sales up to 7 days back. Models are saved as `lgbm_weekly_<store>_w<k>.txt`.
+
+### 4.1d Forecasts: ensembles (`data/forecasts/ens_*.parquet`)
+
+Built by `pipeline/06_ensemble.py` from other forecast files. Same columns as the inputs.
+
+- `ens_ets_lgbm_kaggle`: equal-weight average of ETS and LightGBM. WRMSSE 0.693, worse than LightGBM alone: better at item levels, but ETS drags down every aggregate level.
+- `ens_ets_lgbm_mo_kaggle`: the same average, reconciled middle-out. Within each store × department × day the item forecasts are rescaled to sum to LightGBM's total. M5 levels 1–9 are sums of store × department cells, so they equal LightGBM exactly, while levels 10–12 get the averaged item mix. WRMSSE 0.668 (best so far).
+- Weights are not tuned on the scoring window. Caveat: the middle-out idea was chosen after seeing the plain average fail on this window, so confirming it on a second window would strengthen the result.
+
 ### 4.2 Metrics: `data/metrics/series_metrics.parquet`
 
 Written by `pipeline/03_evaluate.py`, overwritten on each run. One row per (`model`, `id`) for the forecast files passed in, computed over the target days that all those models share (and where the item was on the shelf). Columns: `model`, `id`, `cat_id`, `store_id`, `n_days`, `actual` and `forecast` (sums over the window), `bias_pct`, `wape_pct` (both NULL when the series sold nothing in the window), `mae`, `rmse`, `rmsse`, `weight`, `scale`. Summaries average these with equal weight per series, except WRMSSE.
