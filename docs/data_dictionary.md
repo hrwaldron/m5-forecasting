@@ -133,6 +133,13 @@ Built by `pipeline/02_seasonal_naive.py`, scored by `pipeline/03_evaluate.py`. B
 
 853,720 rows per file (28 × 30,490). In the last build the fallback to earlier weeks was never needed.
 
+### 4.1b Forecasts: `data/forecasts/ets_kaggle.parquet`
+
+Built by `pipeline/04_ets.py`. Kaggle setup (train through 2016-04-24, horizons 1–28). statsforecast `AutoETS(season_length=7)` fitted per item-store series on its full history; the model (error/trend/season type) is chosen per series by AICc. Same columns as the seasonal-naive files plus `ets_model` (e.g. `ETS(A,N,A)`). `forecast` is DOUBLE and clipped at 0. With `--train-days N` the file is `ets_<N>d_kaggle.parquet`.
+
+- Series with no sales in the training window are constant; AutoETS fits a flat level (`ETS(A,N,N)`) to them without a model search.
+- Aggregate M5 levels are scored bottom-up (sums of these item-store forecasts).
+
 ### 4.2 Metrics: `data/metrics/series_metrics.parquet`
 
 Written by `pipeline/03_evaluate.py`, overwritten on each run. One row per (`model`, `id`) for the forecast files passed in, computed over the target days that all those models share (and where the item was on the shelf). Columns: `model`, `id`, `cat_id`, `store_id`, `n_days`, `actual` and `forecast` (sums over the window), `bias_pct`, `wape_pct` (both NULL when the series sold nothing in the window), `mae`, `rmse`, `rmsse`, `weight`, `scale`. Summaries average these with equal weight per series, except WRMSSE.

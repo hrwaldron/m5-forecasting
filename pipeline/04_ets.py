@@ -1,0 +1,145 @@
+"""ETS forecasts for all 30,490 item-store series (Kaggle setup).
+
+Setup: one origin, the M5 validation phase.
+    train on history up to 2016-04-24, forecast 2016-04-25 .. 2016-05-22
+    (horizons 1-28), so the 12-level WRMSSE from 03_evaluate.py is directly
+    comparable to the seasonal-naive benchmark (0.870) and the leaderboard.
+
+Model: statsforecast's AutoETS with weekly seasonality (season_length = 7),
+fitted separately to each item-store series. For each series it fits the
+candidate exponential-smoothing models (error / trend / season each none,
+additive or multiplicative, trend optionally damped) and keeps the one with
+the lowest AICc, as R's forecast::ets does. Multiplicative components need
+strictly positive data, so on these zero-heavy series it nearly always picks
+additive models, most often ETS(A,N,A) (level + weekly pattern, no trend) or
+ETS(A,N,N) (level only, i.e. simple exponential smoothing).
+
+Design choices:
+- Training window: by default the full history of each series from its first
+  priced day (as in the M5 ETS benchmarks). --train-days N keeps only the
+  last N days. On a 500-series sample, full / 2-year / 1-year windows gave
+  the same accuracy within noise; the shorter windows are 1.5-2x faster.
+- Negative forecasts are clipped to 0 (additive ETS can go below zero on
+  low-volume series; sales cannot). The number clipped is reported.
+- Aggregate levels are scored bottom-up: 03_evaluate.py sums these
+  item-store forecasts to each level.
+- Processed one store at a time (~3,000 series), all CPU cores per store.
+
+Input:  data/processed/m5_long/<store>.parquet
+Output: data/forecasts/ets_kaggle.parquet            (full history)
+        data/forecasts/ets_<N>d_kaggle.parquet       (with --train-days N)
+
+Run from the project root (about 1-1.5 hours with full history on 8 cores):
+    uv run python pipeline/04_ets.py
+    uv run python pipeline/04_ets.py --train-days 365
+"""
+
+import argparse
+from collections import Counter
+from datetime import date, timedelta
+from pathlib import Path
+import time
+
+import duckdb
+import pandas as pd
+from statsforecast import StatsForecast
+from statsforecast.models import AutoETS
+
+LONG_DIR = Path("data/processed/m5_long")
+OUT_DIR = Path("data/forecasts")
+
+TRAIN_END = date(2016, 4, 24)
+HORIZON = 28
+SEASON = 7
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--train-days", type=int, default=None,
+                        help="use only the last N days of history (default: all)")
+    parser.add_argument("--stores", nargs="+", default=None,
+                        help="only these stores, e.g. CA_1 (for testing; writes a *_test file)")
+    args = parser.parse_args()
+    train_days = args.train_days
+    name = f"ets_{train_days}d_kaggle" if train_days else "ets_kaggle"
+    if args.stores:
+        name += "_test"
+    out_file = OUT_DIR / f"{name}.parquet"
+    train_start = TRAIN_END - timedelta(days=train_days - 1) if train_days else date(2011, 1, 1)
+
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    con = duckdb.connect()
+    parts, model_counts = [], Counter()
+
+    store_files = sorted(LONG_DIR.glob("*.parquet"))
+    if args.stores:
+        store_files = [f for f in store_files if f.stem in args.stores]
+    print(f"AutoETS(season_length={SEASON}), train {train_start} .. {TRAIN_END}, "
+          f"horizon {HORIZON}, {len(store_files)} stores")
+    for f in store_files:
+        t = time.time()
+        # statsforecast's input format: unique_id, ds (date), y (target).
+        df = con.execute(f"""
+            SELECT id AS unique_id, CAST(date AS TIMESTAMP) AS ds, CAST(sales AS DOUBLE) AS y
+            FROM '{f}'
+            WHERE date BETWEEN DATE '{train_start}' AND DATE '{TRAIN_END}'
+            ORDER BY id, date
+        """).df()
+
+        sf = StatsForecast(models=[AutoETS(season_length=SEASON)], freq="D", n_jobs=-1)
+        sf.fit(df)
+        fc = sf.predict(h=HORIZON)
+
+        # Which ETS model was chosen for each series (fitted_ is one row per series).
+        # For a constant series (e.g. no sales in the window) AutoETS skips the
+        # model search and fits a flat level; its result has no "method" name,
+        # only "components" (error, trend, season, damped), e.g. "ANNN".
+        def method_name(model: dict) -> str:
+            if "method" in model:
+                return model["method"]
+            e, t, s, _ = model["components"]
+            return f"ETS({e},{t},{s})"
+
+        methods = [method_name(m.model_) for m in sf.fitted_[:, 0]]
+        model_counts.update(methods)
+        fc["ets_model"] = fc["unique_id"].map(dict(zip(sf.uids, methods)))
+        parts.append(fc)
+        print(f"  {f.stem}: {df.unique_id.nunique():,} series in {time.time() - t:,.0f}s")
+
+    fc = pd.concat(parts, ignore_index=True)
+    n_negative = int((fc["AutoETS"] < 0).sum())
+
+    con.register("fc", fc)
+    con.execute(f"""
+        COPY (
+            SELECT DATE '{TRAIN_END}'                         AS train_end,
+                   CAST(ds AS DATE)                           AS target_date,
+                   CAST(CAST(ds AS DATE) - DATE '{TRAIN_END}' AS TINYINT) AS lead_days,
+                   unique_id                                  AS id,
+                   split_part(unique_id, '_', 4) || '_' || split_part(unique_id, '_', 5) AS store_id,
+                   GREATEST("AutoETS", 0)                     AS forecast,   -- clip negatives
+                   ets_model
+            FROM fc
+            ORDER BY target_date, id
+        ) TO '{out_file}' (FORMAT parquet, COMPRESSION zstd)
+    """)
+
+    rows, series, first_t, last_t, nulls = con.execute(f"""
+        SELECT COUNT(*), COUNT(DISTINCT id), MIN(target_date), MAX(target_date),
+               COUNT(*) FILTER (WHERE forecast IS NULL OR isnan(forecast))
+        FROM '{out_file}'
+    """).fetchone()
+    print(f"\nWrote {out_file} in {(time.time() - t0) / 60:,.1f} min")
+    print(f"  rows:          {rows:,}   (expect {30_490 * HORIZON:,})")
+    print(f"  series:        {series:,}   (expect 30,490)")
+    print(f"  targets:       {first_t} -> {last_t}   (expect 2016-04-25 -> 2016-05-22)")
+    print(f"  missing/NaN:   {nulls:,}")
+    print(f"  clipped to 0:  {n_negative:,} negative forecasts")
+    print("  models chosen:")
+    for m, n in model_counts.most_common():
+        print(f"    {m:<14} {n:>7,}  ({100 * n / sum(model_counts.values()):.1f}%)")
+
+
+if __name__ == "__main__":
+    main()
