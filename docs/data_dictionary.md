@@ -1,0 +1,195 @@
+# M5 Data Dictionary
+
+Source: [M5 Forecasting – Accuracy](https://www.kaggle.com/competitions/m5-forecasting-accuracy) (Kaggle, 2020). Walmart unit sales for 3,049 products across 10 stores in 3 US states, daily from 2011-01-29 to 2016-05-22.
+
+Raw files live in `data/raw/` and are not committed (Kaggle's rules don't allow redistributing them). See the README for the download command.
+
+> Row counts marked "≈" are from the competition documentation. The pipeline's sanity checks confirm the exact numbers.
+
+---
+
+## 1. The product and store hierarchy
+
+| Level | Values | Count |
+|---|---|---|
+| State (`state_id`) | CA, TX, WI | 3 |
+| Store (`store_id`) | CA_1–CA_4, TX_1–TX_3, WI_1–WI_3 | 10 |
+| Category (`cat_id`) | FOODS, HOBBIES, HOUSEHOLD | 3 |
+| Department (`dept_id`) | FOODS_1–3, HOBBIES_1–2, HOUSEHOLD_1–2 | 7 |
+| Item (`item_id`) | e.g. `HOBBIES_1_001` | 3,049 |
+| Item × store (`id`) | e.g. `HOBBIES_1_001_CA_1_evaluation` | 30,490 |
+
+Item IDs encode their department: `FOODS_3_090` is item 090 in department FOODS_3. The bottom-level series is one item at one store. Summing up through store, state, department and category gives the 12 aggregation levels (42,840 series in total) that the competition was scored on.
+
+---
+
+## 2. Raw files
+
+### `sales_train_evaluation.csv` (core table, used)
+Wide format: one row per item × store, one column per day.
+
+| Column | Type | Description |
+|---|---|---|
+| `id` | string | `item_id` + `store_id` + `_evaluation`. Unique per row. |
+| `item_id` | string | Product |
+| `dept_id` | string | Department |
+| `cat_id` | string | Category |
+| `store_id` | string | Store |
+| `state_id` | string | State |
+| `d_1` … `d_1941` | integer | Units sold that day (d_1 = 2011-01-29, d_1941 = 2016-05-22) |
+
+Rows: 30,490. Columns: 1,947.
+
+### `sales_train_validation.csv` (not used)
+Same layout, but stops at `d_1913` and the IDs end in `_validation`. Kaggle released it first, during the competition. It's a subset of the evaluation file, so the pipeline ignores it.
+
+### `calendar.csv` (used)
+One row per day, including the 28 days after the sales history ends (the competition's forecast horizon).
+
+| Column | Type | Description |
+|---|---|---|
+| `date` | date | Calendar date |
+| `wm_yr_wk` | integer | Walmart week ID. **Join key to prices.** |
+| `weekday` | string | Saturday … Friday |
+| `wday` | integer | 1 = Saturday … 7 = Friday (Walmart weeks start on Saturday) |
+| `month`, `year` | integer | |
+| `d` | string | Day code `d_1` … `d_1969`. **Join key to sales.** |
+| `event_name_1`, `event_type_1` | string | Holiday or event on that day, if any. Types: Sporting, Cultural, National, Religious |
+| `event_name_2`, `event_type_2` | string | A second event on the same day (rare) |
+| `snap_CA`, `snap_TX`, `snap_WI` | 0/1 | Whether SNAP (food-assistance) purchases were allowed that day in that state |
+
+Rows: ≈1,969 (2011-01-29 to 2016-06-19).
+
+### `sell_prices.csv` (used)
+| Column | Type | Description |
+|---|---|---|
+| `store_id` | string | Store |
+| `item_id` | string | Product |
+| `wm_yr_wk` | integer | Walmart week |
+| `sell_price` | float | Price in USD, averaged over that week |
+
+Rows: ≈6.8M. Expected grain: one row per store × item × week. **If an item has no row for a week, it wasn't on sale that week.**
+
+### `sample_submission.csv` (not used)
+Kaggle's upload format (`id`, `F1`…`F28`). This project evaluates with its own rolling-origin backtests instead.
+
+---
+
+## 3. How the files join
+
+```
+sales (item_id, store_id, d) ──d──► calendar (d, date, wm_yr_wk, …)
+          │                                     │
+          └───── item_id + store_id + wm_yr_wk ──┴──► sell_prices
+```
+
+1. **Sales → calendar on `d`.** After unpivoting, each sales row carries a day code that matches exactly one calendar row.
+2. **Sales → prices on `store_id` + `item_id` + `wm_yr_wk`.** Prices are weekly, so the calendar is the bridge: it maps each day to its Walmart week.
+
+**Key checks before trusting a join:**
+- `calendar.d` is unique.
+- `sell_prices` is unique on (`store_id`, `item_id`, `wm_yr_wk`); otherwise the join duplicates sales rows.
+- After the join: 30,490 distinct series, and total units unchanged apart from the rows deliberately dropped (see 5.1).
+
+---
+
+## 4. Processed table: `data/processed/m5_long/<store_id>.parquet`
+
+Built by `pipeline/01_build_long_table.py`. One row per item × store × day, from the day the item first has a price. One file per store (10 files); read them as one table with `read_parquet('data/processed/m5_long/*.parquet')`.
+
+Checked output (last build): 46,881,677 rows, 30,490 series, 2011-01-29 → 2016-05-22, 48 MB on disk. No duplicate (`id`, `d_num`) rows. Total units 66,927,173, the same as the raw file, so every dropped row had zero sales.
+
+| Column | Type | Description |
+|---|---|---|
+| `id`, `item_id`, `dept_id`, `cat_id`, `store_id`, `state_id` | string | Hierarchy (as above) |
+| `date` | DATE | Calendar date |
+| `d_num` | SMALLINT | Day number 1–1941 (handy for time-based splits) |
+| `sales` | SMALLINT | Units sold (the forecast target) |
+| `sell_price` | FLOAT | That week's price |
+| `wm_yr_wk` | INTEGER | Walmart week |
+| `wday`, `month` | TINYINT | Calendar parts |
+| `year` | SMALLINT | |
+| `event_name_1/2`, `event_type_1/2` | string | Events (null if none) |
+| `snap` | TINYINT | SNAP flag **for the row's own state** |
+
+Within each file, sorted by `id`, `date`. Compressed with zstd.
+
+### 4.1 Forecasts: `data/forecasts/seasonal_naive_<S>d_<setup>.parquet`
+
+Built by `pipeline/02_seasonal_naive.py`, scored by `pipeline/03_evaluate.py`. Both setups target 2016-04-25 → 2016-05-22, the last four weeks of the data (the M5 validation period), so every forecast has an actual. Only days where the item has a price are scored; in this window, every series was on the shelf on every target day.
+
+- `setup = kaggle`: one origin, trained through 2016-04-24, horizons 1–28 days. This is the M5 validation setup; use it for leaderboard-comparable scores.
+- `setup = rolling`: 28 origins, one target day each, always 28 days ahead. Origin *k* trains through 2016-03-28 + *k* days.
+- `S` is the season length in days. `7d`: latest same weekday no later than the train end (Kaggle setup: last week repeated, M5's "sNaive"; rolling: the train-end day). `364d`: same weekday 52 weeks before the target, which is the same under both setups. The yearly files have a NULL forecast for 10,825 item-days (1.3%) whose items had no history a year before the target day.
+
+| Column | Type | Description |
+|---|---|---|
+| `train_end` | DATE | Last day of training data for this origin |
+| `target_date` | DATE | Day being forecast |
+| `lead_days` | TINYINT | `target_date − train_end` (1–28 Kaggle, 28 rolling) |
+| `id`, `store_id` | string | Series |
+| `forecast` | SMALLINT | Sales on the latest same-weekday day ≤ `train_end` |
+| `source_date` | DATE | The day the forecast value was copied from |
+
+853,720 rows per file (28 × 30,490). In the last build the fallback to earlier weeks was never needed.
+
+### 4.2 Metrics: `data/metrics/series_metrics.parquet`
+
+Written by `pipeline/03_evaluate.py`, overwritten on each run. One row per (`model`, `id`) for the forecast files passed in, computed over the target days that all those models share (and where the item was on the shelf). Columns: `model`, `id`, `cat_id`, `store_id`, `n_days`, `actual` and `forecast` (sums over the window), `bias_pct`, `wape_pct` (both NULL when the series sold nothing in the window), `mae`, `rmse`, `rmsse`, `weight`, `scale`. Summaries average these with equal weight per series, except WRMSSE.
+
+- `scale`: mean squared day-to-day change in sales from the series' first non-zero sale to the day before the first target day (2016-04-24 for the default backtest). `rmsse = rmse / sqrt(scale)`.
+- `weight`: the series' share of dollar sales (units × price) over the 28 days up to that same day, across all 30,490 series. WRMSSE = Σ weight × RMSSE / Σ weight over the series being summarised (renormalised, because series without a common forecast are excluded).
+- With the default backtest these match the M5 validation-phase scales and weights; checked against a direct calculation from the raw wide CSV on a sample of series (exact match). WRMSSE in this file is the item-store level (M5 level 12).
+
+### 4.3 Metrics: `data/metrics/level_metrics.parquet`
+
+Written by `pipeline/03_evaluate.py`, overwritten on each run. One row per (`model`, `level`) with `name`, `n_series` and `wrmsse`, for the 12 M5 aggregation levels (total, state, store, category, department, state × category, state × department, store × category, store × department, item, item × state, item × store; 42,840 series). The headline metric is the mean of the 12 level WRMSSEs, the Kaggle M5 score. Each aggregate series has its own scale (from its own aggregated history) and weight (dollar share within its level).
+
+Checked against an independent pandas/NumPy implementation from the raw CSVs: weekly sNaive in the Kaggle setup scores 0.870 on both, matching on every level. The score is leaderboard-comparable only with the Kaggle setup and complete coverage (the script reports coverage).
+
+---
+
+## 5. Design decisions
+
+### 5.1 Pre-launch zeros are dropped
+In the raw file, an item shows 0 sales on every day before it goes on sale. Those zeros mean "not on the shelf," not "no demand." Keeping them would:
+- pull forecasts toward zero for newly launched items,
+- make the data look much sparser (more intermittent) than it really is,
+- distort error metrics that scale by historical demand (e.g. RMSSE).
+
+Rule: a day is kept only if the item has a price that week (inner join to `sell_prices`). Zeros **after** launch are kept, since they are real (if noisy) demand observations.
+
+*Caveat:* a gap in prices in the middle of an item's history (temporarily delisted) is dropped by the same rule. *Checked:* through 2016-04-24 there are no such gaps. Once an item has a price, it has one every week, so each series in the long table is a continuous daily run from its first priced day.
+
+### 5.2 One SNAP column instead of three
+Each state has its own SNAP days, and only the row's own state matters. Collapsing `snap_CA/TX/WI` into one `snap` column avoids giving the model two irrelevant columns per row.
+
+### 5.3 Compact types and Parquet
+Daily sales fit in 2 bytes (`SMALLINT`) and flags in 1 byte (`TINYINT`). With columnar Parquet and zstd compression, the long table is far smaller than the raw CSVs and loads much faster.
+
+### 5.4 DuckDB for the reshape
+Unpivoting to about 59M rows in pandas would need the whole table in memory. DuckDB streams it and writes Parquet directly, with memory capped at 12 GB.
+
+### 5.5 One store at a time, one file per store
+A single sort of the full ~59M-row long table ran out of memory at the 12 GB cap. Processing one store at a time (~6M rows before the price filter) keeps each sort small; the full build takes about a minute. DuckDB spills to `data/tmp/` if a step still exceeds the cap. Stores are also a natural partition for later work: backtests and model training can read or run one store at a time.
+
+### 5.6 Pre-launch filter removes ~21% of rows, 0 units
+The full grid has 30,490 × 1,941 = 59,181,090 item-days; the price filter keeps 46,881,677. All 12.3M dropped rows have zero sales, which supports the rule in 5.1: before an item has a price, its zeros carry no demand information.
+
+---
+
+## 6. Known quirks to watch
+
+- **Weeks start on Saturday.** `wday = 1` is Saturday, not Monday. Watch for this when aggregating to weeks.
+- **Christmas Day:** stores are closed, so sales are near zero every year. Treat it as a known holiday, not an anomaly.
+- **Heavy intermittency:** many item-store series are mostly zeros even after launch, especially in HOBBIES and HOUSEHOLD. This affects metric choice and model design.
+- **Prices are weekly averages,** so a mid-week price change shows up as an in-between price.
+
+---
+
+## References
+- Kaggle, *M5 Forecasting – Accuracy*: Data tab and competition overview.
+- Makridakis, Spiliotis & Assimakopoulos, *M5 Competitors' Guide* (2020).
+- Makridakis, Spiliotis & Assimakopoulos (2022). "The M5 competition: Background, organization, and implementation." *International Journal of Forecasting*, 38(4), 1325–1336.
+- Hewamalage, Montero-Manso, Bergmeir & Hyndman (2021). "A Look at the Evaluation Setup of the M5 Forecasting Competition." arXiv:2108.03588.
+
