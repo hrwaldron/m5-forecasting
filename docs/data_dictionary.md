@@ -154,7 +154,22 @@ Built by `pipeline/06_ensemble.py` from other forecast files. Same columns as th
 
 - `ens_ets_lgbm_kaggle`: equal-weight average of ETS and LightGBM. WRMSSE 0.693, worse than LightGBM alone: better at item levels, but ETS drags down every aggregate level.
 - `ens_ets_lgbm_mo_kaggle`: the same average, reconciled middle-out. Within each store × department × day the item forecasts are rescaled to sum to LightGBM's total. M5 levels 1–9 are sums of store × department cells, so they equal LightGBM exactly, while levels 10–12 get the averaged item mix. WRMSSE 0.668 (best so far).
-- Weights are not tuned on the scoring window. Caveat: the middle-out idea was chosen after seeing the plain average fail on this window, so confirming it on a second window would strengthen the result.
+- `ens_ets_lgbmw_mo_kaggle`: the same, with weekly LightGBM (`lgbm_weekly_kaggle`, 0.665) instead of the single model. WRMSSE **0.661** (best so far).
+- Weights are not tuned on the scoring window.
+- Second-window check (origin 2016-03-27, scoring 2016-03-28 → 04-24, files `*_te20160327`): weekly LightGBM 0.525, plain 50/50 average 0.587, middle-out 0.525. The plain average failing is confirmed; middle-out never loses to LightGBM (levels 1–9 are LightGBM's by construction), but its item-level gain varies by window (0.822 vs 0.832 on the test window, 0.826 vs 0.826 on the earlier one).
+
+### 4.1e Forecasts: model selection (`data/forecasts/sel_*.parquet`)
+
+Built by `pipeline/07_select.py`: choose between ETS and weekly LightGBM per series using their accuracy on the previous window (2016-03-28 → 04-24, from `--train-end 2016-03-27` runs), then apply the choice to the test window. `data/metrics/sel_*_choice.parquet` holds each series' previous-window MSE and weight.
+
+| Rule | Plain | Middle-out to weekly LightGBM |
+|---|---|---|
+| `series` (lower MSE per item-store) | 0.676 | 0.664 |
+| `cell` (lower weighted RMSSE per store × dept) | 0.671 | 0.665 |
+| `inverse_mse` (weights ∝ 1/MSE per item-store) | 0.693 | 0.661 |
+| reference: 50/50 average | 0.693 | 0.661 |
+
+Selection never beats the fixed 50/50 average. Reason: the previous window's winner wins again on the test window for only 50.4% of series (a coin flip, at every volume level); where one model won by 30%+ in the previous window, it wins again only 39.8% of the time (a lucky window does not repeat). Per-series past accuracy carries no usable information here, which matches the forecasting literature (combination beats selection when the selection data are noisy).
 
 ### 4.2 Metrics: `data/metrics/series_metrics.parquet`
 
