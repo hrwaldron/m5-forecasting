@@ -27,11 +27,13 @@ Design choices:
 
 Input:  data/processed/m5_long/<store>.parquet
 Output: data/forecasts/ets_kaggle.parquet            (full history)
+        data/forecasts/ets_te<YYYYMMDD>.parquet      (with --train-end other than 2016-04-24)
         data/forecasts/ets_<N>d_kaggle.parquet       (with --train-days N)
 
 Run from the project root (about 1-1.5 hours with full history on 8 cores):
     uv run python pipeline/04_ets.py
     uv run python pipeline/04_ets.py --train-days 365
+    uv run python pipeline/04_ets.py --train-end 2016-03-27   # earlier window -> ets_te20160327.parquet
 """
 
 import argparse
@@ -48,7 +50,7 @@ from statsforecast.models import AutoETS
 LONG_DIR = Path("data/processed/m5_long")
 OUT_DIR = Path("data/forecasts")
 
-TRAIN_END = date(2016, 4, 24)
+DEFAULT_TRAIN_END = date(2016, 4, 24)   # M5 validation phase; --train-end overrides
 HORIZON = 28
 SEASON = 7
 
@@ -59,9 +61,15 @@ def main() -> None:
                         help="use only the last N days of history (default: all)")
     parser.add_argument("--stores", nargs="+", default=None,
                         help="only these stores, e.g. CA_1 (for testing; writes a *_test file)")
+    parser.add_argument("--train-end", type=date.fromisoformat, default=DEFAULT_TRAIN_END,
+                        help="last training day (default 2016-04-24, the Kaggle setup); "
+                             "e.g. 2016-03-27 for the window before it")
     args = parser.parse_args()
     train_days = args.train_days
-    name = f"ets_{train_days}d_kaggle" if train_days else "ets_kaggle"
+    TRAIN_END = args.train_end
+    # Kaggle origin -> *_kaggle; any other origin -> *_te<YYYYMMDD> (nothing is overwritten)
+    setup = "kaggle" if TRAIN_END == DEFAULT_TRAIN_END else f"te{TRAIN_END:%Y%m%d}"
+    name = f"ets_{train_days}d_{setup}" if train_days else f"ets_{setup}"
     if args.stores:
         name += "_test"
     out_file = OUT_DIR / f"{name}.parquet"
@@ -133,7 +141,8 @@ def main() -> None:
     print(f"\nWrote {out_file} in {(time.time() - t0) / 60:,.1f} min")
     print(f"  rows:          {rows:,}   (expect {30_490 * HORIZON:,})")
     print(f"  series:        {series:,}   (expect 30,490)")
-    print(f"  targets:       {first_t} -> {last_t}   (expect 2016-04-25 -> 2016-05-22)")
+    print(f"  targets:       {first_t} -> {last_t}   "
+          f"(expect {TRAIN_END + timedelta(days=1)} -> {TRAIN_END + timedelta(days=HORIZON)})")
     print(f"  missing/NaN:   {nulls:,}")
     print(f"  clipped to 0:  {n_negative:,} negative forecasts")
     print("  models chosen:")

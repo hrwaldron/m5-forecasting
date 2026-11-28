@@ -11,7 +11,7 @@ Two modes:
 - --weekly: four models per store, one per forecast week. The week-k model
   (k = 1..4) uses sales features at least 7k days old and forecasts horizons
   7k-6 .. 7k, so short horizons can use the most recent sales. The week-4
-  model is the single-mode model.
+  model is the single-mode model. WRMSSE 0.665 (gain mostly at levels 1-4, 8, 10-12).
 
 Model design:
 - One model per store, trained on all ~3,049 items of that store ("global"
@@ -42,6 +42,7 @@ single mode):
 Input:  data/processed/m5_long/<store>.parquet
 Output: data/forecasts/lgbm_kaggle.parquet         (single)
         data/forecasts/lgbm_weekly_kaggle.parquet  (--weekly)
+        data/forecasts/lgbm[_weekly]_te<YYYYMMDD>.parquet  (--train-end other than 2016-04-24)
         data/models/<name>_<store>[_w<k>].txt      (trained models)
         data/metrics/<name>_feature_importance.parquet (gain per feature, store, model)
 
@@ -49,6 +50,8 @@ Run from the project root:
     uv run python pipeline/05_lightgbm.py
     uv run python pipeline/05_lightgbm.py --weekly
     uv run python pipeline/05_lightgbm.py --stores CA_1 --max-rounds 200   # quick test
+    uv run python pipeline/05_lightgbm.py --train-end 2016-03-27   # earlier window ->
+                                                                   # lgbm_te20160327.parquet
 """
 
 import argparse
@@ -65,10 +68,19 @@ OUT_DIR = Path("data/forecasts")
 MODEL_DIR = Path("data/models")
 METRICS_DIR = Path("data/metrics")
 
-TRAIN_END = date(2016, 4, 24)
+DEFAULT_TRAIN_END = date(2016, 4, 24)                   # M5 validation phase
 HORIZON = 28
-VALID_START = TRAIN_END - timedelta(days=HORIZON - 1)   # 2016-03-28
-TRAIN_START = date(2013, 4, 25)                          # 3 years of training rows
+# Set by set_train_end() (from --train-end); defaults reproduce the Kaggle setup.
+TRAIN_END = VALID_START = TRAIN_START = None
+
+
+def set_train_end(train_end: date) -> None:
+    """Training end, early-stopping window (last 28 training days) and the
+    first training row (3 years back) all move together with the origin."""
+    global TRAIN_END, VALID_START, TRAIN_START
+    TRAIN_END = train_end
+    VALID_START = TRAIN_END - timedelta(days=HORIZON - 1)   # 2016-03-28 by default
+    TRAIN_START = TRAIN_END - timedelta(days=1095)          # 2013-04-25 by default
 
 CATEGORICAL = ["item_id", "dept_id", "cat_id", "event_name_1", "event_type_1"]
 FEATURES = [
@@ -159,9 +171,17 @@ def main() -> None:
     parser.add_argument("--stores", nargs="+", default=None,
                         help="only these stores, e.g. CA_1 (for testing; writes a *_test file)")
     parser.add_argument("--max-rounds", type=int, default=3000)
+    parser.add_argument("--train-end", type=date.fromisoformat, default=DEFAULT_TRAIN_END,
+                        help="last training day (default 2016-04-24, the Kaggle setup); "
+                             "e.g. 2016-03-27 for the window before it")
     args = parser.parse_args()
+    set_train_end(args.train_end)
+    # Kaggle origin -> *_kaggle; any other origin -> *_te<YYYYMMDD> (nothing is overwritten)
+    setup = "kaggle" if TRAIN_END == DEFAULT_TRAIN_END else f"te{TRAIN_END:%Y%m%d}"
     name = ("lgbm_weekly" if args.weekly else "lgbm") + ("_test" if args.stores else "")
-    out_file = OUT_DIR / f"{name}_kaggle.parquet"
+    if setup != "kaggle":
+        name += f"_{setup}"
+    out_file = OUT_DIR / (f"{name}_kaggle.parquet" if setup == "kaggle" else f"{name}.parquet")
 
     # (tag, minimum lag, first horizon, last horizon) for each model per store
     if args.weekly:
@@ -248,7 +268,8 @@ def main() -> None:
     print(f"\nWrote {out_file} in {(time.time() - t0) / 60:,.1f} min")
     print(f"  rows:          {rows:,}   (expect {3_049 * n_stores * HORIZON:,})")
     print(f"  series:        {series:,}   (expect {3_049 * n_stores:,})")
-    print(f"  targets:       {first_t} -> {last_t}   (expect 2016-04-25 -> 2016-05-22)")
+    print(f"  targets:       {first_t} -> {last_t}   "
+          f"(expect {TRAIN_END + timedelta(days=1)} -> {TRAIN_END + timedelta(days=HORIZON)})")
     print(f"  missing/NaN:   {nulls:,}")
     print(f"  duplicates:    {dupes:,}")
 
