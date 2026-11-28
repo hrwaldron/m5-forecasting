@@ -171,6 +171,19 @@ Built by `pipeline/07_select.py`: choose between ETS and weekly LightGBM per ser
 
 Selection never beats the fixed 50/50 average. Reason: the previous window's winner wins again on the test window for only 50.4% of series (a coin flip, at every volume level); where one model won by 30%+ in the previous window, it wins again only 39.8% of the time (a lucky window does not repeat). Per-series past accuracy carries no usable information here, which matches the forecasting literature (combination beats selection when the selection data are noisy).
 
+### 4.1f Forecasts: recursive LightGBM (`data/forecasts/lgbm_recursive_*.parquet`)
+
+Built by `pipeline/08_lightgbm_recursive.py`: one model per store with sales features from 1 day back, trained on real sales; forecasting loops over the 28 days and writes each day's forecasts into the history before forecasting the next. Same features, parameters and training rows as `05_lightgbm.py` (shared `build_features`).
+
+| 12-level WRMSSE | Test window (origin 04-24) | Earlier window (origin 03-27) | Mean |
+|---|---|---|---|
+| Direct weekly LightGBM | 0.665 | 0.525 | 0.595 |
+| Recursive LightGBM | 0.548 | 0.795 | 0.672 |
+| Recursive + direct weekly, 50/50 | 0.538 | 0.586 | 0.562 |
+| ETS + recursive + direct, middle-out to rec+dir | 0.536 | 0.586 | 0.561 |
+
+The recursive model over-forecasts in both windows (+3% and +10% on total units), and the bias jumps between day 1 (no forecasts in the history yet) and days 2–3 in both windows (−2.9% → +5–8%; +4.6% → +11–18%), so the feedback itself adds upward bias. Likely cause: the model was trained on integer lags (mostly 0) but is fed fractional expected values (e.g. 0.4), which a tree can treat like a sale. On the earlier window the origin is Easter Sunday, so the most recent history was also unusual. Lesson: a single-window result can be badly misleading; the recursive + direct combination is the most robust across both windows.
+
 ### 4.2 Metrics: `data/metrics/series_metrics.parquet`
 
 Written by `pipeline/03_evaluate.py`, overwritten on each run. One row per (`model`, `id`) for the forecast files passed in, computed over the target days that all those models share (and where the item was on the shelf). Columns: `model`, `id`, `cat_id`, `store_id`, `n_days`, `actual` and `forecast` (sums over the window), `bias_pct`, `wape_pct` (both NULL when the series sold nothing in the window), `mae`, `rmse`, `rmsse`, `weight`, `scale`. Summaries average these with equal weight per series, except WRMSSE.

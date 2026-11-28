@@ -109,13 +109,30 @@ PARAMS = dict(
 )
 
 
-def build_features(con: duckdb.DuckDBPyConnection, store_file: Path, min_lag: int) -> pd.DataFrame:
+def build_features(con: duckdb.DuckDBPyConnection, store_file: Path, min_lag: int,
+                   future: str | None = None, history_from: date | None = None,
+                   rows_from: date | None = None, rows_to: date | None = None) -> pd.DataFrame:
     """One row per item-day from TRAIN_START to the last target day, with features.
 
     All sales-based features are at least `min_lag` days old.
+
+    Optional arguments, used by the recursive model (08_lightgbm_recursive.py):
+      future        name of a registered table (id, date, forecast); its forecasts
+                    fill the sales history after the train end, as if they were
+                    real sales (this is what makes forecasting recursive)
+      history_from  read only history from this date (faster; the sales features
+                    need at most ~400 days, but price_discount, price_change_7 and
+                    days_since_launch are then wrong and must come from a full build)
+      rows_from/to  return only rows in this date range (default TRAIN_START ..)
     """
     last_target = TRAIN_END + timedelta(days=HORIZON)
     L = min_lag
+    future_sales = "f.forecast" if future else "NULL"
+    future_join = f"LEFT JOIN {future} f USING (id, date)" if future else ""
+    history_filter = f"AND date >= DATE '{history_from}'" if history_from else ""
+    rows_filter = f"date >= DATE '{rows_from or TRAIN_START}'"
+    if rows_to:
+        rows_filter += f" AND date <= DATE '{rows_to}'"
 
     def window(days: int) -> str:
         # the `days` days ending L days back: rows t-(L+days-1) .. t-L
@@ -126,10 +143,11 @@ def build_features(con: duckdb.DuckDBPyConnection, store_file: Path, min_lag: in
             SELECT id, item_id, dept_id, cat_id, date,
                    CAST(sales AS DOUBLE) AS y,
                    -- Leakage guard: history visible to features stops at the train end.
-                   CASE WHEN date <= DATE '{TRAIN_END}' THEN CAST(sales AS DOUBLE) END AS s,
+                   CASE WHEN date <= DATE '{TRAIN_END}' THEN CAST(sales AS DOUBLE)
+                        ELSE {future_sales} END AS s,
                    sell_price, wday, month, event_name_1, event_type_1, snap
-            FROM '{store_file}'
-            WHERE date <= DATE '{last_target}'
+            FROM '{store_file}' {future_join}
+            WHERE date <= DATE '{last_target}' {history_filter}
         ),
         feat AS (
             SELECT *,
@@ -156,7 +174,7 @@ def build_features(con: duckdb.DuckDBPyConnection, store_file: Path, min_lag: in
             WINDOW w AS (PARTITION BY id ORDER BY date)
         )
         SELECT * EXCLUDE (s) FROM feat
-        WHERE date >= DATE '{TRAIN_START}'
+        WHERE {rows_filter}
         ORDER BY id, date
     """).df()
     for c in CATEGORICAL:
