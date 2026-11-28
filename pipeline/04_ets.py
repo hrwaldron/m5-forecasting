@@ -25,15 +25,28 @@ Design choices:
   item-store forecasts to each level.
 - Processed one store at a time (~3,000 series), all CPU cores per store.
 
+Holidays (--events): ETS cannot take holiday inputs, so holidays are handled
+around it ("clean, forecast, adjust", as in classic retail planning):
+  1. Lifts: for each event x day offset (-3..+3) x store x department, how
+     much sales differ from a normal day, from past occurrences of the same
+     event (events.py). Mother's Day 2016 gets the Mother's Day lift of
+     2011-2015; a big holiday never affects a small one.
+  2. Clean: history sales on event days are divided by their lift (store
+     closures, lift < 0.3 i.e. Christmas, are replaced by the item's average of
+     the same weekday 1-2 weeks around), so ETS learns the normal pattern.
+  3. Adjust: the ETS forecast for a future event day is multiplied by its lift.
+
 Input:  data/processed/m5_long/<store>.parquet
 Output: data/forecasts/ets_kaggle.parquet            (full history)
         data/forecasts/ets_te<YYYYMMDD>.parquet      (with --train-end other than 2016-04-24)
+        data/forecasts/ets_ev_<setup>.parquet        (with --events)
         data/forecasts/ets_<N>d_kaggle.parquet       (with --train-days N)
 
 Run from the project root (about 1-1.5 hours with full history on 8 cores):
     uv run python pipeline/04_ets.py
     uv run python pipeline/04_ets.py --train-days 365
     uv run python pipeline/04_ets.py --train-end 2016-03-27   # earlier window -> ets_te20160327.parquet
+    uv run python pipeline/04_ets.py --events                 # clean, forecast, adjust for holidays
 """
 
 import argparse
@@ -44,6 +57,8 @@ import time
 
 import duckdb
 import pandas as pd
+
+import events
 from statsforecast import StatsForecast
 from statsforecast.models import AutoETS
 
@@ -64,12 +79,15 @@ def main() -> None:
     parser.add_argument("--train-end", type=date.fromisoformat, default=DEFAULT_TRAIN_END,
                         help="last training day (default 2016-04-24, the Kaggle setup); "
                              "e.g. 2016-03-27 for the window before it")
+    parser.add_argument("--events", action="store_true",
+                        help="clean holiday effects from history, re-apply them to the forecast")
     args = parser.parse_args()
     train_days = args.train_days
     TRAIN_END = args.train_end
     # Kaggle origin -> *_kaggle; any other origin -> *_te<YYYYMMDD> (nothing is overwritten)
     setup = "kaggle" if TRAIN_END == DEFAULT_TRAIN_END else f"te{TRAIN_END:%Y%m%d}"
-    name = f"ets_{train_days}d_{setup}" if train_days else f"ets_{setup}"
+    base = "ets_ev" if args.events else "ets"
+    name = f"{base}_{train_days}d_{setup}" if train_days else f"{base}_{setup}"
     if args.stores:
         name += "_test"
     out_file = OUT_DIR / f"{name}.parquet"
@@ -78,7 +96,8 @@ def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     con = duckdb.connect()
-    parts, model_counts = [], Counter()
+    parts, lift_parts, model_counts = [], [], Counter()
+    last_target = TRAIN_END + timedelta(days=HORIZON)
 
     store_files = sorted(LONG_DIR.glob("*.parquet"))
     if args.stores:
@@ -88,12 +107,49 @@ def main() -> None:
     for f in store_files:
         t = time.time()
         # statsforecast's input format: unique_id, ds (date), y (target).
-        df = con.execute(f"""
-            SELECT id AS unique_id, CAST(date AS TIMESTAMP) AS ds, CAST(sales AS DOUBLE) AS y
-            FROM '{f}'
-            WHERE date BETWEEN DATE '{train_start}' AND DATE '{TRAIN_END}'
-            ORDER BY id, date
-        """).df()
+        if not args.events:
+            df = con.execute(f"""
+                SELECT id AS unique_id, CAST(date AS TIMESTAMP) AS ds, CAST(sales AS DOUBLE) AS y
+                FROM '{f}'
+                WHERE date BETWEEN DATE '{train_start}' AND DATE '{TRAIN_END}'
+                ORDER BY id, date
+            """).df()
+        else:
+            # Lifts from this store's history up to the train end; the day's lift is
+            # the product over its labels (a day can be e.g. Easter-2 and Purim End+1).
+            events.create_event_lifts(con, str(f), TRAIN_END)
+            con.execute("""
+                CREATE OR REPLACE TEMP TABLE lift_day AS
+                SELECT d.date, l.store_id, l.dept_id, EXP(SUM(LN(l.lift))) AS lift
+                FROM event_day d JOIN event_lift l USING (event, event_offset)
+                GROUP BY ALL
+            """)
+            lift_parts.append(con.execute(f"""
+                SELECT * FROM lift_day
+                WHERE date > DATE '{TRAIN_END}' AND date <= DATE '{last_target}'
+            """).df())
+            df = con.execute(f"""
+                WITH h AS (
+                    SELECT id, store_id, dept_id, date, CAST(sales AS DOUBLE) AS y
+                    FROM '{f}'
+                    WHERE date BETWEEN DATE '{train_start}' AND DATE '{TRAIN_END}'
+                ),
+                hl AS (
+                    SELECT h.*, COALESCE(ld.lift, 1) AS lift
+                    FROM h LEFT JOIN lift_day ld USING (date, store_id, dept_id)
+                ),
+                closed AS (   -- store closed (Christmas): item's same weekday 1-2 weeks around
+                    SELECT a.id, a.date, AVG(b.y) AS normal
+                    FROM hl a JOIN h b ON b.id = a.id AND b.date - a.date IN (-14, -7, 7, 14)
+                    WHERE a.lift < {events.CLOSED_LIFT}
+                    GROUP BY ALL
+                )
+                SELECT a.id AS unique_id, CAST(a.date AS TIMESTAMP) AS ds,
+                       CASE WHEN a.lift >= {events.CLOSED_LIFT} THEN a.y / a.lift
+                            ELSE COALESCE(c.normal, a.y) END AS y
+                FROM hl a LEFT JOIN closed c USING (id, date)
+                ORDER BY a.id, a.date
+            """).df()
 
         sf = StatsForecast(models=[AutoETS(season_length=SEASON)], freq="D", n_jobs=-1)
         sf.fit(df)
@@ -119,6 +175,11 @@ def main() -> None:
     n_negative = int((fc["AutoETS"] < 0).sum())
 
     con.register("fc", fc)
+    # Future event days: forecast x lift (1 when there is no event or no history).
+    lifts = (pd.concat(lift_parts, ignore_index=True) if lift_parts else
+             pd.DataFrame({"date": pd.Series(dtype="datetime64[us]"), "store_id": pd.Series(dtype=str),
+                           "dept_id": pd.Series(dtype=str), "lift": pd.Series(dtype=float)}))
+    con.register("lifts", lifts)
     con.execute(f"""
         COPY (
             SELECT DATE '{TRAIN_END}'                         AS train_end,
@@ -126,9 +187,13 @@ def main() -> None:
                    CAST(CAST(ds AS DATE) - DATE '{TRAIN_END}' AS TINYINT) AS lead_days,
                    unique_id                                  AS id,
                    split_part(unique_id, '_', 4) || '_' || split_part(unique_id, '_', 5) AS store_id,
-                   GREATEST("AutoETS", 0)                     AS forecast,   -- clip negatives
+                   GREATEST("AutoETS", 0) * COALESCE(l.lift, 1) AS forecast,  -- clip negatives
                    ets_model
             FROM fc
+            LEFT JOIN lifts l
+                   ON CAST(l.date AS DATE) = CAST(fc.ds AS DATE)
+                  AND l.store_id = split_part(unique_id, '_', 4) || '_' || split_part(unique_id, '_', 5)
+                  AND l.dept_id  = split_part(unique_id, '_', 1) || '_' || split_part(unique_id, '_', 2)
             ORDER BY target_date, id
         ) TO '{out_file}' (FORMAT parquet, COMPRESSION zstd)
     """)

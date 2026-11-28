@@ -184,6 +184,15 @@ Built by `pipeline/08_lightgbm_recursive.py`: one model per store with sales fea
 
 The recursive model over-forecasts in both windows (+3% and +10% on total units), and the bias jumps between day 1 (no forecasts in the history yet) and days 2–3 in both windows (−2.9% → +5–8%; +4.6% → +11–18%), so the feedback itself adds upward bias. Likely cause: the model was trained on integer lags (mostly 0) but is fed fractional expected values (e.g. 0.4), which a tree can treat like a sale. On the earlier window the origin is Easter Sunday, so the most recent history was also unusual. Lesson: a single-window result can be badly misleading; the recursive + direct combination is the most robust across both windows.
 
+### 4.1g Holidays: event windows (`pipeline/events.py`, `--events`)
+
+Every calendar day gets two labels: `event_ahead` (nearest event today or in the next 3 days, e.g. `Thanksgiving-1`) and `event_behind` (nearest event 1–3 days ago, e.g. `Easter+1`); `none` otherwise. Each event keeps its own identity, so past Mother's Days inform future Mother's Days and a big holiday does not spill onto a small one. Two labels keep overlapping events apart (Good Friday 2016 is both `Easter-2` and `Purim End+1`). The calendar covers the forecast period, so the labels are known in advance.
+
+- LightGBM (`05 --events`, `08 --events`): `event_ahead` and `event_behind` replace `event_name_1` / `event_type_1` as categorical features. Outputs `lgbm_weekly_ev_*`, `lgbm_recursive_ev_*`.
+- ETS (`04 --events`, output `ets_ev_*`): clean, forecast, adjust. Lift per event × day offset × store × department = geometric mean over past occurrences of (cell sales ÷ median of the same weekday 1–4 weeks around), shrunk toward 1 with 2 pseudo-occurrences. History is divided by the lift (Christmas closures, lift < 0.3, replaced by the item's same-weekday average), ETS is fitted on the cleaned history, and future event days are multiplied by the lift (product of both labels' lifts).
+- Example lifts (CA_1, mean over departments): Thanksgiving −1 day 1.07, day 0 0.64, +1 0.85; Easter −3..−1 ≈ 1.12, day 0 0.84; Mother's Day day 0 0.88; Purim End ≈ 1.0 throughout.
+- Results: pending (runs on both windows).
+
 ### 4.2 Metrics: `data/metrics/series_metrics.parquet`
 
 Written by `pipeline/03_evaluate.py`, overwritten on each run. One row per (`model`, `id`) for the forecast files passed in, computed over the target days that all those models share (and where the item was on the shelf). Columns: `model`, `id`, `cat_id`, `store_id`, `n_days`, `actual` and `forecast` (sums over the window), `bias_pct`, `wape_pct` (both NULL when the series sold nothing in the window), `mae`, `rmse`, `rmsse`, `weight`, `scale`. Summaries average these with equal weight per series, except WRMSSE.

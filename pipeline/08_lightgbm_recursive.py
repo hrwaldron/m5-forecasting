@@ -34,6 +34,7 @@ Output: data/forecasts/lgbm_recursive_kaggle.parquet  (or _te<YYYYMMDD> with --t
 Run from the project root:
     uv run python pipeline/08_lightgbm_recursive.py
     uv run python pipeline/08_lightgbm_recursive.py --stores CA_1 --max-rounds 50   # quick test
+    uv run python pipeline/08_lightgbm_recursive.py --events      # event-window features
 """
 
 import argparse
@@ -54,7 +55,7 @@ lgbm05 = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(lgbm05)
 
 HORIZON = lgbm05.HORIZON
-FEATURES, CATEGORICAL, PARAMS = lgbm05.FEATURES, lgbm05.CATEGORICAL, lgbm05.PARAMS
+PARAMS = lgbm05.PARAMS
 LONG_DIR, OUT_DIR, MODEL_DIR = lgbm05.LONG_DIR, lgbm05.OUT_DIR, lgbm05.MODEL_DIR
 
 # Features that depend on past sales: recomputed at every step of the loop.
@@ -69,11 +70,14 @@ def main() -> None:
                         help="only these stores, e.g. CA_1 (for testing; writes a *_test file)")
     parser.add_argument("--max-rounds", type=int, default=3000)
     parser.add_argument("--train-end", type=date.fromisoformat, default=lgbm05.DEFAULT_TRAIN_END)
+    parser.add_argument("--events", action="store_true",
+                        help="event-window features (event x day offset), see events.py")
     args = parser.parse_args()
     lgbm05.set_train_end(args.train_end)
+    features, categorical = lgbm05.feature_sets(args.events)
     train_end, valid_start = lgbm05.TRAIN_END, lgbm05.VALID_START
     setup = "kaggle" if train_end == lgbm05.DEFAULT_TRAIN_END else f"te{train_end:%Y%m%d}"
-    name = "lgbm_recursive" + ("_test" if args.stores else "")
+    name = "lgbm_recursive" + ("_ev" if args.events else "") + ("_test" if args.stores else "")
     out_file = OUT_DIR / f"{name}_{setup}.parquet"
     model_tag = name if setup == "kaggle" else f"{name}_{setup}"
 
@@ -99,12 +103,12 @@ def main() -> None:
         lead = (df.date - pd.Timestamp(train_end)).dt.days
         train, static = df[lead <= 0], df[lead >= 1].set_index(["id", "date"])
         fit, valid = train[train.date < pd.Timestamp(valid_start)], train[train.date >= pd.Timestamp(valid_start)]
-        dfit = lgb.Dataset(fit[FEATURES], fit.y, categorical_feature=CATEGORICAL)
-        dvalid = lgb.Dataset(valid[FEATURES], valid.y, reference=dfit)
+        dfit = lgb.Dataset(fit[features], fit.y, categorical_feature=categorical)
+        dvalid = lgb.Dataset(valid[features], valid.y, reference=dfit)
         m = lgb.train(PARAMS, dfit, num_boost_round=args.max_rounds, valid_sets=[dvalid],
                       callbacks=[lgb.early_stopping(100, verbose=False)])
         best_iter, valid_rmse = m.best_iteration, m.best_score["valid_0"]["rmse"]
-        model = lgb.train(PARAMS, lgb.Dataset(train[FEATURES], train.y, categorical_feature=CATEGORICAL),
+        model = lgb.train(PARAMS, lgb.Dataset(train[features], train.y, categorical_feature=categorical),
                           num_boost_round=best_iter)
         model.save_model(str(MODEL_DIR / f"{model_tag}_{store}.txt"))
         t_train = time.time() - t
@@ -129,7 +133,7 @@ def main() -> None:
             assert x.lag_0w.notna().mean() > 0.99, f"{store} day {h}: lag 1 missing"
             p = pd.DataFrame({"id": step.index.get_level_values("id"),
                               "date": step.index.get_level_values("date"),
-                              "forecast": model.predict(x[FEATURES])})
+                              "forecast": model.predict(x[features])})
             future = pd.concat([future, p], ignore_index=True)
 
         future["store_id"] = store

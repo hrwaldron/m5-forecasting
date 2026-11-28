@@ -50,6 +50,7 @@ Run from the project root:
     uv run python pipeline/05_lightgbm.py
     uv run python pipeline/05_lightgbm.py --weekly
     uv run python pipeline/05_lightgbm.py --stores CA_1 --max-rounds 200   # quick test
+    uv run python pipeline/05_lightgbm.py --weekly --events        # event-window features
     uv run python pipeline/05_lightgbm.py --train-end 2016-03-27   # earlier window ->
                                                                    # lgbm_te20160327.parquet
 """
@@ -60,6 +61,8 @@ from pathlib import Path
 import time
 
 import duckdb
+
+import events
 import lightgbm as lgb
 import pandas as pd
 
@@ -92,6 +95,24 @@ FEATURES = [
     "rmean_7", "rmean_28", "rmean_56", "rmean_180", "rstd_28",
     "rmean_7_ly",
 ]
+
+# --events: replace the event-day features (event_name_1/event_type_1, set only
+# on the event day itself) with two labels per day that carry the event and the
+# day offset, e.g. event_ahead "Thanksgiving-1", event_behind "Easter+1"
+# (see events.py). Each event keeps its own identity, so the model learns each
+# holiday's pre/post pattern from past occurrences of that same holiday.
+OLD_EVENT_FEATURES = ["event_name_1", "event_type_1"]
+EVENT_WINDOW_FEATURES = ["event_ahead", "event_behind"]
+
+
+def feature_sets(use_events: bool) -> tuple[list[str], list[str]]:
+    """(features, categorical features) for the default or the --events model."""
+    if not use_events:
+        return FEATURES, CATEGORICAL
+    drop = set(OLD_EVENT_FEATURES)
+    return ([c for c in FEATURES if c not in drop] + EVENT_WINDOW_FEATURES,
+            [c for c in CATEGORICAL if c not in drop] + EVENT_WINDOW_FEATURES)
+
 
 PARAMS = dict(
     objective="tweedie",
@@ -127,6 +148,7 @@ def build_features(con: duckdb.DuckDBPyConnection, store_file: Path, min_lag: in
     """
     last_target = TRAIN_END + timedelta(days=HORIZON)
     L = min_lag
+    events.ensure_event_window(con)
     future_sales = "f.forecast" if future else "NULL"
     future_join = f"LEFT JOIN {future} f USING (id, date)" if future else ""
     history_filter = f"AND date >= DATE '{history_from}'" if history_from else ""
@@ -145,8 +167,10 @@ def build_features(con: duckdb.DuckDBPyConnection, store_file: Path, min_lag: in
                    -- Leakage guard: history visible to features stops at the train end.
                    CASE WHEN date <= DATE '{TRAIN_END}' THEN CAST(sales AS DOUBLE)
                         ELSE {future_sales} END AS s,
-                   sell_price, wday, month, event_name_1, event_type_1, snap
+                   sell_price, wday, month, event_name_1, event_type_1, snap,
+                   ew.event_ahead, ew.event_behind
             FROM '{store_file}' {future_join}
+            LEFT JOIN event_window_cal ew USING (date)
             WHERE date <= DATE '{last_target}' {history_filter}
         ),
         feat AS (
@@ -177,7 +201,7 @@ def build_features(con: duckdb.DuckDBPyConnection, store_file: Path, min_lag: in
         WHERE {rows_filter}
         ORDER BY id, date
     """).df()
-    for c in CATEGORICAL:
+    for c in CATEGORICAL + EVENT_WINDOW_FEATURES:
         df[c] = df[c].astype("category")
     return df
 
@@ -192,11 +216,15 @@ def main() -> None:
     parser.add_argument("--train-end", type=date.fromisoformat, default=DEFAULT_TRAIN_END,
                         help="last training day (default 2016-04-24, the Kaggle setup); "
                              "e.g. 2016-03-27 for the window before it")
+    parser.add_argument("--events", action="store_true",
+                        help="event-window features (event x day offset), see events.py")
     args = parser.parse_args()
     set_train_end(args.train_end)
+    features, categorical = feature_sets(args.events)
     # Kaggle origin -> *_kaggle; any other origin -> *_te<YYYYMMDD> (nothing is overwritten)
     setup = "kaggle" if TRAIN_END == DEFAULT_TRAIN_END else f"te{TRAIN_END:%Y%m%d}"
-    name = ("lgbm_weekly" if args.weekly else "lgbm") + ("_test" if args.stores else "")
+    name = ("lgbm_weekly" if args.weekly else "lgbm") + ("_ev" if args.events else "") \
+        + ("_test" if args.stores else "")
     if setup != "kaggle":
         name += f"_{setup}"
     out_file = OUT_DIR / (f"{name}_kaggle.parquet" if setup == "kaggle" else f"{name}.parquet")
@@ -237,24 +265,24 @@ def main() -> None:
             assert test.lag_0w.notna().mean() > 0.99, f"{store} {tag}: lags missing in test rows"
 
             # 1. Early stopping on the last 28 training days -> number of trees.
-            dfit = lgb.Dataset(fit[FEATURES], fit.y, categorical_feature=CATEGORICAL)
-            dvalid = lgb.Dataset(valid[FEATURES], valid.y, reference=dfit)
+            dfit = lgb.Dataset(fit[features], fit.y, categorical_feature=categorical)
+            dvalid = lgb.Dataset(valid[features], valid.y, reference=dfit)
             m = lgb.train(PARAMS, dfit, num_boost_round=args.max_rounds, valid_sets=[dvalid],
                           callbacks=[lgb.early_stopping(100, verbose=False)])
             best_iter, valid_rmse = m.best_iteration, m.best_score["valid_0"]["rmse"]
 
             # 2. Refit on all training rows with that number of trees.
-            dall = lgb.Dataset(train[FEATURES], train.y, categorical_feature=CATEGORICAL)
+            dall = lgb.Dataset(train[features], train.y, categorical_feature=categorical)
             model = lgb.train(PARAMS, dall, num_boost_round=best_iter)
             suffix = "" if tag == "all" else f"_{tag}"
             model.save_model(str(MODEL_DIR / f"{name}_{store}{suffix}.txt"))
 
             p = test[["id", "date"]].copy()
-            p["forecast"] = model.predict(test[FEATURES])
+            p["forecast"] = model.predict(test[features])
             p["store_id"] = store
             preds.append(p)
             importance.append(pd.DataFrame({
-                "store_id": store, "model": tag, "feature": FEATURES,
+                "store_id": store, "model": tag, "feature": features,
                 "gain": model.feature_importance(importance_type="gain"),
             }))
             print(f"  {store} {tag:>3} (min lag {min_lag:>2}, h {h_first:>2}-{h_last:>2}): "
