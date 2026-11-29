@@ -41,6 +41,7 @@ Run from the project root:
     uv run python pipeline/02_seasonal_naive.py                                   # weekly, rolling
     uv run python pipeline/02_seasonal_naive.py --season-days 364                 # yearly, rolling
     uv run python pipeline/02_seasonal_naive.py --setup kaggle                    # weekly, Kaggle
+    uv run python pipeline/02_seasonal_naive.py --setup te20160327                # earlier window
 """
 
 import argparse
@@ -57,6 +58,9 @@ OUT_DIR = Path("data/forecasts")
 SETUPS = {
     "rolling": dict(first_train_end=date(2016, 3, 28), lead_days=28, n_origins=28, n_targets=1),
     "kaggle":  dict(first_train_end=date(2016, 4, 24), lead_days=1,  n_origins=1,  n_targets=28),
+    # The Kaggle setup moved back 28 days: the earlier backtest window used by
+    # the --train-end 2016-03-27 runs of 04/05/08 (scores 2016-03-28 .. 04-24).
+    "te20160327": dict(first_train_end=date(2016, 3, 27), lead_days=1, n_origins=1, n_targets=28),
 }
 
 

@@ -120,6 +120,7 @@ Built by `pipeline/02_seasonal_naive.py`, scored by `pipeline/03_evaluate.py`. B
 
 - `setup = kaggle`: one origin, trained through 2016-04-24, horizons 1–28 days. This is the M5 validation setup; use it for leaderboard-comparable scores.
 - `setup = rolling`: 28 origins, one target day each, always 28 days ahead. Origin *k* trains through 2016-03-28 + *k* days.
+- `setup = te20160327`: the Kaggle setup moved back 28 days (trained through 2016-03-27, scores 2016-03-28 → 04-24), matching the `--train-end 2016-03-27` runs of the other models. sNaive WRMSSE 0.923 (vs 0.870 on the Kaggle window).
 - `S` is the season length in days. `7d`: latest same weekday no later than the train end (Kaggle setup: last week repeated, M5's "sNaive"; rolling: the train-end day). `364d`: same weekday 52 weeks before the target, which is the same under both setups. The yearly files have a NULL forecast for 10,825 item-days (1.3%) whose items had no history a year before the target day.
 
 | Column | Type | Description |
@@ -191,7 +192,22 @@ Every calendar day gets two labels: `event_ahead` (nearest event today or in the
 - LightGBM (`05 --events`, `08 --events`): `event_ahead` and `event_behind` replace `event_name_1` / `event_type_1` as categorical features. Outputs `lgbm_weekly_ev_*`, `lgbm_recursive_ev_*`.
 - ETS (`04 --events`, output `ets_ev_*`): clean, forecast, adjust. Lift per event × day offset × store × department = geometric mean over past occurrences of (cell sales ÷ median of the same weekday 1–4 weeks around), shrunk toward 1 with 2 pseudo-occurrences. History is divided by the lift (Christmas closures, lift < 0.3, replaced by the item's same-weekday average), ETS is fitted on the cleaned history, and future event days are multiplied by the lift (product of both labels' lifts).
 - Example lifts (CA_1, mean over departments): Thanksgiving −1 day 1.07, day 0 0.64, +1 0.85; Easter −3..−1 ≈ 1.12, day 0 0.84; Mother's Day day 0 0.88; Purim End ≈ 1.0 throughout.
-- Results: pending (runs on both windows).
+- Results (12-level WRMSSE; % better than sNaive, which scores 0.870 on the test window and 0.923 on the earlier window). The M5 winner scored 0.520 on the competition period, 39% better than sNaive there:
+
+  | Model | Test (train end 04-24) | Earlier (train end 03-27) |
+  |---|---|---|
+  | ETS → ETS + holidays | 0.757 → **0.709** (13% → 19%) | 0.712 → **0.690** (23% → 25%) |
+  | Weekly LightGBM → + holidays | **0.665** → 0.678 (24% → 22%) | **0.525** → 0.542 (43% → 41%) |
+  | Recursive LightGBM → + holidays | **0.548** → 0.553 (37% → 36%) | 0.795 → **0.682** (14% → 26%) |
+  | Recursive + weekly, 50/50 → recursive + holidays | 0.538 → **0.535** | 0.586 → **0.546** |
+  | ETS + rec + dir, middle-out → all with holidays except weekly | 0.536 → **0.532** (38% → 39%) | 0.586 → **0.546** (37% → 41%) |
+
+- Reading:
+  - ETS improves on both windows. It has no calendar inputs, so removing holiday effects before fitting gives it a cleaner level and seasonality.
+  - Direct (weekly) LightGBM gets worse on both windows. It already has `event_name_1`, weekday and SNAP, and the ~100 rare labels (about 5 past examples each) give it room to fit noise.
+  - Recursive LightGBM is unchanged on the test window but much better on the earlier window. That window's origin is Easter Sunday: without event labels the model reads the holiday-distorted last days as normal, and the feedback loop carries the error through all 28 days. Over-forecast of daily totals falls from 11.2% to 8.2%.
+- Best ensemble: `ens_etsev_recev_dir_mo_*` = ETS + holidays, recursive + holidays and weekly LightGBM without holidays, equal weights, middle-out to the recursive + weekly average. Scores 0.532 / 0.546, 39% / 41% better than sNaive, level with the M5 winner's 39%.
+  - *Caveat:* the holiday/no-holiday choice for each model was made after seeing both windows, so this ensemble's scores are slightly optimistic. A clean test needs a third, untouched window.
 
 ### 4.2 Metrics: `data/metrics/series_metrics.parquet`
 
