@@ -237,6 +237,19 @@ No modelling decision used this window. The ensemble recipes are the ones fixed 
 - The headline changes: the best ensemble is 39% / 41% / 29% better than sNaive on the three windows, 36% on average, against the winner's 39%. "Level with the winner" came from one window; averaged over three, it is about 3 points behind.
 - Recursive LightGBM is the unstable part: best single model on the test window (0.548), poor on the other two (0.79), with daily totals over-forecast by about 10%. Its ensemble share helps on average (36% vs 32% without it) but adds window-to-window variance. Fixing its upward bias is the main remaining lever.
 
+### 4.1j Cross-store and intermittency features (`05 --extra`): no consistent gain
+
+Six extra features: the item's mean sales per stocking store across all stores and within the state (7 and 28 days), days since the last sale, and the share of zero days in 28. All are at least the minimum lag old. Output `lgbm_weekly_x_*`.
+
+| Model | Test | Earlier |
+|---|---|---|
+| Weekly LightGBM → + extra | 0.665 → 0.658 | 0.525 → 0.534 |
+| Best ensemble → with weekly + extra | 0.532 → 0.532 | 0.546 → 0.550 |
+
+- Better on one window and worse on the other, so not adopted. The third window was not run, because a mixed result on the first two would not justify it.
+- Each new feature gets about 1–1.5% of the gain. `rmean_28` alone gets about 69%. With `item_id` and 3 years of the item's own history, the other stores add little that the model does not already have.
+- The extra model wins more individual series (28–31% vs 25–26% in a head-to-head), but item-level WRMSSE barely moves (0.832 → 0.831). Level 10–12 scores sit at about 0.82–0.83 for every model tried. That is close to the noise floor of daily item sales, so the differences between models come from the aggregate levels 1–9, which are driven by bias and level, not by item detail.
+
 ### 4.2 Metrics: `data/metrics/series_metrics.parquet`
 
 Written by `pipeline/03_evaluate.py`, overwritten on each run. One row per (`model`, `id`) for the forecast files passed in, computed over the target days that all those models share (and where the item was on the shelf). Columns: `model`, `id`, `cat_id`, `store_id`, `n_days`, `actual` and `forecast` (sums over the window), `bias_pct`, `wape_pct` (both NULL when the series sold nothing in the window), `mae`, `rmse`, `rmsse`, `weight`, `scale`. Summaries average these with equal weight per series, except WRMSSE.
