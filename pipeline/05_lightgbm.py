@@ -51,6 +51,7 @@ Run from the project root:
     uv run python pipeline/05_lightgbm.py --weekly
     uv run python pipeline/05_lightgbm.py --stores CA_1 --max-rounds 200   # quick test
     uv run python pipeline/05_lightgbm.py --weekly --events        # event-window features
+    uv run python pipeline/05_lightgbm.py --weekly --extra         # cross-store + intermittency
     uv run python pipeline/05_lightgbm.py --train-end 2016-03-27   # earlier window ->
                                                                    # lgbm_te20160327.parquet
 """
@@ -105,13 +106,49 @@ OLD_EVENT_FEATURES = ["event_name_1", "event_type_1"]
 EVENT_WINDOW_FEATURES = ["event_ahead", "event_behind"]
 
 
-def feature_sets(use_events: bool) -> tuple[list[str], list[str]]:
-    """(features, categorical features) for the default or the --events model."""
-    if not use_events:
-        return FEATURES, CATEGORICAL
-    drop = set(OLD_EVENT_FEATURES)
-    return ([c for c in FEATURES if c not in drop] + EVENT_WINDOW_FEATURES,
-            [c for c in CATEGORICAL if c not in drop] + EVENT_WINDOW_FEATURES)
+# --extra: features from data the base model does not use (all at least L days old).
+#   cross-store   the same item's sales in all 10 stores / in the store's state
+#                 (mean per store that stocks it), rolling 7 and 28 days.
+#                 A store model otherwise sees only its own store; for a sparse
+#                 item, the other stores give a much steadier demand signal.
+#   intermittency days since the last sale (as of L days back) and the share of
+#                 zero days in the 28 days ending L back. Separate "how often
+#                 does it sell" from "how much when it sells", which a rolling
+#                 mean mixes together.
+EXTRA_FEATURES = ["xs_all_rmean_7", "xs_all_rmean_28", "xs_state_rmean_7", "xs_state_rmean_28",
+                  "days_since_sale", "zero_share_28"]
+
+
+def feature_sets(use_events: bool, use_extra: bool = False) -> tuple[list[str], list[str]]:
+    """(features, categorical features) for the default, --events and/or --extra model."""
+    features, categorical = list(FEATURES), list(CATEGORICAL)
+    if use_events:
+        drop = set(OLD_EVENT_FEATURES)
+        features = [c for c in features if c not in drop] + EVENT_WINDOW_FEATURES
+        categorical = [c for c in categorical if c not in drop] + EVENT_WINDOW_FEATURES
+    if use_extra:
+        features += EXTRA_FEATURES
+    return features, categorical
+
+
+def ensure_cross_store(con: duckdb.DuckDBPyConnection) -> None:
+    """Temp table xstore(item_id, state_id, date, s_all, s_state): the item's mean
+    daily sales per stocking store, across all stores and within each state.
+    Same leakage guard as the store features: NULL after the train end."""
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE xstore AS
+        WITH st AS (
+            SELECT item_id, state_id, date,
+                   SUM(sales)::DOUBLE AS s, COUNT(*) AS n
+            FROM '{LONG_DIR}/*.parquet'
+            WHERE date <= DATE '{TRAIN_END}' AND date >= DATE '{TRAIN_START}' - 400
+            GROUP BY ALL
+        )
+        SELECT item_id, state_id, date,
+               SUM(s) OVER (PARTITION BY item_id, date) / SUM(n) OVER (PARTITION BY item_id, date) AS s_all,
+               s / n AS s_state
+        FROM st
+    """)
 
 
 PARAMS = dict(
@@ -132,7 +169,8 @@ PARAMS = dict(
 
 def build_features(con: duckdb.DuckDBPyConnection, store_file: Path, min_lag: int,
                    future: str | None = None, history_from: date | None = None,
-                   rows_from: date | None = None, rows_to: date | None = None) -> pd.DataFrame:
+                   rows_from: date | None = None, rows_to: date | None = None,
+                   extra: bool = False) -> pd.DataFrame:
     """One row per item-day from TRAIN_START to the last target day, with features.
 
     All sales-based features are at least `min_lag` days old.
@@ -145,6 +183,10 @@ def build_features(con: duckdb.DuckDBPyConnection, store_file: Path, min_lag: in
                     need at most ~400 days, but price_discount, price_change_7 and
                     days_since_launch are then wrong and must come from a full build)
       rows_from/to  return only rows in this date range (default TRAIN_START ..)
+      extra         add EXTRA_FEATURES (cross-store and intermittency); needs
+                    ensure_cross_store(con) first. Not for the recursive model:
+                    forecasts are never exactly 0, so days_since_sale and
+                    zero_share_28 would break once forecasts fill the history.
     """
     last_target = TRAIN_END + timedelta(days=HORIZON)
     L = min_lag
@@ -160,6 +202,31 @@ def build_features(con: duckdb.DuckDBPyConnection, store_file: Path, min_lag: in
         # the `days` days ending L days back: rows t-(L+days-1) .. t-L
         return f"w ROWS BETWEEN {L + days - 1} PRECEDING AND {L} PRECEDING"
 
+    if extra:
+        extra_cte = f""",
+        xf AS (
+            -- calendar of item x state x day for the store's state, so ROWS windows are day windows
+            SELECT x.item_id, x.date,
+                   AVG(x.s_all)   OVER (xw ROWS BETWEEN {L + 6} PRECEDING AND {L} PRECEDING)  AS xs_all_rmean_7,
+                   AVG(x.s_all)   OVER (xw ROWS BETWEEN {L + 27} PRECEDING AND {L} PRECEDING) AS xs_all_rmean_28,
+                   AVG(x.s_state) OVER (xw ROWS BETWEEN {L + 6} PRECEDING AND {L} PRECEDING)  AS xs_state_rmean_7,
+                   AVG(x.s_state) OVER (xw ROWS BETWEEN {L + 27} PRECEDING AND {L} PRECEDING) AS xs_state_rmean_28
+            FROM (SELECT d.item_id, d.date, xs.s_all, xs.s_state
+                  FROM (SELECT DISTINCT item_id, date FROM base) d
+                  LEFT JOIN xstore xs ON xs.item_id = d.item_id AND xs.date = d.date
+                                     AND xs.state_id = '{store_file.stem.split("_")[0]}') x
+            WINDOW xw AS (PARTITION BY x.item_id ORDER BY x.date)
+        )"""
+        extra_cols = f""",
+                   -- days since the last sale, seen from L days back
+                   (date - {L}) - MAX(CASE WHEN s > 0 THEN date END)
+                       OVER (w ROWS BETWEEN UNBOUNDED PRECEDING AND {L} PRECEDING)  AS days_since_sale,
+                   AVG(CASE WHEN s = 0 THEN 1.0 WHEN s > 0 THEN 0.0 END)
+                       OVER ({window(28)})                                         AS zero_share_28"""
+        extra_join = "LEFT JOIN xf USING (item_id, date)"
+    else:
+        extra_cte = extra_cols = extra_join = ""
+
     df = con.execute(f"""
         WITH base AS (
             SELECT id, item_id, dept_id, cat_id, date,
@@ -172,7 +239,7 @@ def build_features(con: duckdb.DuckDBPyConnection, store_file: Path, min_lag: in
             FROM '{store_file}' {future_join}
             LEFT JOIN event_window_cal ew USING (date)
             WHERE date <= DATE '{last_target}' {history_filter}
-        ),
+        ){extra_cte},
         feat AS (
             SELECT *,
                    LAG(s, {L})      OVER w AS lag_0w,
@@ -193,8 +260,8 @@ def build_features(con: duckdb.DuckDBPyConnection, store_file: Path, min_lag: in
                    sell_price / LAG(sell_price, 7) OVER w - 1                AS price_change_7,
                    date - MIN(date) OVER (PARTITION BY id)                   AS days_since_launch,
                    dayofmonth(date)                                          AS dom,
-                   weekofyear(date)                                          AS week
-            FROM base
+                   weekofyear(date)                                          AS week{extra_cols}
+            FROM base {extra_join}
             WINDOW w AS (PARTITION BY id ORDER BY date)
         )
         SELECT * EXCLUDE (s) FROM feat
@@ -218,13 +285,15 @@ def main() -> None:
                              "e.g. 2016-03-27 for the window before it")
     parser.add_argument("--events", action="store_true",
                         help="event-window features (event x day offset), see events.py")
+    parser.add_argument("--extra", action="store_true",
+                        help="cross-store and intermittency features (EXTRA_FEATURES)")
     args = parser.parse_args()
     set_train_end(args.train_end)
-    features, categorical = feature_sets(args.events)
+    features, categorical = feature_sets(args.events, args.extra)
     # Kaggle origin -> *_kaggle; any other origin -> *_te<YYYYMMDD> (nothing is overwritten)
     setup = "kaggle" if TRAIN_END == DEFAULT_TRAIN_END else f"te{TRAIN_END:%Y%m%d}"
     name = ("lgbm_weekly" if args.weekly else "lgbm") + ("_ev" if args.events else "") \
-        + ("_test" if args.stores else "")
+        + ("_x" if args.extra else "") + ("_test" if args.stores else "")
     if setup != "kaggle":
         name += f"_{setup}"
     out_file = OUT_DIR / (f"{name}_kaggle.parquet" if setup == "kaggle" else f"{name}.parquet")
@@ -240,6 +309,8 @@ def main() -> None:
     con = duckdb.connect()
     con.execute("SET memory_limit = '12GB'")
     con.execute("SET temp_directory = 'data/tmp'")
+    if args.extra:
+        ensure_cross_store(con)
 
     store_files = sorted(LONG_DIR.glob("*.parquet"))
     if args.stores:
@@ -254,7 +325,7 @@ def main() -> None:
         store = f.stem
         for tag, min_lag, h_first, h_last in models:
             t = time.time()
-            df = build_features(con, f, min_lag)
+            df = build_features(con, f, min_lag, extra=args.extra)
             lead = (df.date - pd.Timestamp(TRAIN_END)).dt.days
             train = df[lead <= 0]
             test = df[(lead >= h_first) & (lead <= h_last)]
