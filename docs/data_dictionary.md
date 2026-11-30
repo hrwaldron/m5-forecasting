@@ -207,7 +207,35 @@ Every calendar day gets two labels: `event_ahead` (nearest event today or in the
   - Direct (weekly) LightGBM gets worse on both windows. It already has `event_name_1`, weekday and SNAP, and the ~100 rare labels (about 5 past examples each) give it room to fit noise.
   - Recursive LightGBM is unchanged on the test window but much better on the earlier window. That window's origin is Easter Sunday: without event labels the model reads the holiday-distorted last days as normal, and the feedback loop carries the error through all 28 days. Over-forecast of daily totals falls from 11.2% to 8.2%.
 - Best ensemble: `ens_etsev_recev_dir_mo_*` = ETS + holidays, recursive + holidays and weekly LightGBM without holidays, equal weights, middle-out to the recursive + weekly average. Scores 0.532 / 0.546, 39% / 41% better than sNaive, level with the M5 winner's 39%.
-  - *Caveat:* the holiday/no-holiday choice for each model was made after seeing both windows, so this ensemble's scores are slightly optimistic. A clean test needs a third, untouched window.
+  - *Caveat:* the holiday/no-holiday choice for each model was made after seeing both windows, so this ensemble's scores are slightly optimistic. A clean test needs a third, untouched window (4.1i).
+
+### 4.1h ETS weekday lift (`pipeline/09_weekday_lift.py`)
+
+AutoETS fits about 39% of series (mostly sparse items) without a weekly pattern (ETS(·,·,N)), so they get the same forecast every weekday. The script multiplies those forecasts by the store × department weekday profile: mean sales per weekday ÷ mean over all weekdays, over the 52 weeks up to the train end, leaving out days within 3 days of an event. The profile averages 1, so weekly totals are unchanged (checked: −0.01 to −0.03%). It is post-processing on the ETS output, with no refit. Output `ets_ev_wd_<setup>`.
+
+- ETS + holidays → + weekday lift: 0.709 → 0.684 (test), 0.690 → 0.657 (earlier), 0.708 → 0.690 (third). The gain is mostly at the aggregate levels; item level improves by under 0.005.
+- Inside the middle-out ensemble it changes nothing (0.532 / 0.546): levels 1–9 come from LightGBM, which already has the weekday shape.
+
+### 4.1i Third window (holdout): train through 2016-02-28, score 2016-02-29 → 03-27
+
+No modelling decision used this window. The ensemble recipes are the ones fixed on the first two windows. Setup `te20160228` (sNaive 0.889).
+
+| Model | Test (04-24) | Earlier (03-27) | Third (02-28) | Mean % better than sNaive |
+|---|---|---|---|---|
+| sNaive | 0.870 | 0.923 | 0.889 | — |
+| ETS | 0.757 | 0.712 | 0.734 | 18% |
+| ETS + holidays + weekday lift | 0.684 | 0.657 | 0.690 | 24% |
+| Weekly LightGBM | 0.665 | 0.525 | 0.640 | 32% |
+| Recursive LightGBM | 0.548 | 0.795 | 0.794 | 21% |
+| Recursive + holidays | 0.553 | 0.682 | 0.781 | 25% |
+| ETS ev wd + weekly, middle-out | 0.661 | 0.525 | 0.636 | 32% |
+| ETS + rec + weekly, middle-out (old best) | 0.536 | 0.586 | 0.650 | 34% |
+| ETS ev + rec ev + weekly, middle-out (new best) | **0.532** | **0.546** | **0.628** | **36%** |
+| M5 winner (competition period) | 0.520 | | | 39% |
+
+- The holiday choices hold on the holdout: ETS + holidays (0.734 → 0.708) and recursive + holidays (0.794 → 0.781) both improve, and the new best ensemble beats the old one (0.628 vs 0.650).
+- The headline changes: the best ensemble is 39% / 41% / 29% better than sNaive on the three windows, 36% on average, against the winner's 39%. "Level with the winner" came from one window; averaged over three, it is about 3 points behind.
+- Recursive LightGBM is the unstable part: best single model on the test window (0.548), poor on the other two (0.79), with daily totals over-forecast by about 10%. Its ensemble share helps on average (36% vs 32% without it) but adds window-to-window variance. Fixing its upward bias is the main remaining lever.
 
 ### 4.2 Metrics: `data/metrics/series_metrics.parquet`
 
