@@ -43,6 +43,7 @@ Run from the project root:
     uv run python pipeline/02_seasonal_naive.py --setup kaggle                    # weekly, Kaggle
     uv run python pipeline/02_seasonal_naive.py --setup te20160327                # earlier window
     uv run python pipeline/02_seasonal_naive.py --setup te20160228                # third window (holdout)
+    uv run python pipeline/02_seasonal_naive.py --train-end 2015-06-21            # any origin, horizons 1-28
 """
 
 import argparse
@@ -71,10 +72,17 @@ def main() -> None:
     parser.add_argument("--season-days", type=int, default=7,
                         help="season length in days; must be a multiple of 7")
     parser.add_argument("--setup", choices=SETUPS, default="rolling")
+    parser.add_argument("--train-end", type=date.fromisoformat, default=None,
+                        help="one origin with horizons 1-28 from this train end (setup te<YYYYMMDD>); "
+                             "overrides --setup")
     args = parser.parse_args()
     season, setup = args.season_days, args.setup
     assert season % 7 == 0, "season must be a multiple of 7 to keep the weekday"
-    cfg = SETUPS[setup]
+    if args.train_end:
+        setup = "kaggle" if args.train_end == SETUPS["kaggle"]["first_train_end"] else f"te{args.train_end:%Y%m%d}"
+        cfg = dict(first_train_end=args.train_end, lead_days=1, n_origins=1, n_targets=28)
+    else:
+        cfg = SETUPS[setup]
     out_file = OUT_DIR / f"seasonal_naive_{season}d_{setup}.parquet"
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)

@@ -304,9 +304,36 @@ The full grid has 30,490 × 1,941 = 59,181,090 item-days; the price filter keeps
 
 ---
 
+## 7. Evaluation protocol (`pipeline/10_backtest.py`)
+
+Written on 2026-11-30, before any dev-origin result existed. Changing it later requires a note here saying when and why.
+
+**Why.** By this point about 15 variants had been tried on the same two 2016 windows, and a third (holdout) window showed that a single-window result can be misleading: the best ensemble looked level with the M5 winner on one window but was 29% better than sNaive on the next. Choosing many times on the same windows overfits to them. Differences of 0.005–0.01 are also well below the window-to-window spread of about 0.05–0.1.
+
+**Origin sets.** Each origin trains through a Sunday and forecasts the next 28 days.
+
+| Set | Train ends | Use |
+|---|---|---|
+| `dev` | 2015-01-04, 2015-03-01, 2015-04-26, 2015-06-21, 2015-08-16, 2015-11-08, 2015-12-06, 2016-01-31 | All development decisions |
+| `final` | 2016-02-28, 2016-03-27, 2016-04-24 (Kaggle) | Report only, once at the end of a round of changes |
+
+- The dev windows don't overlap and cover the main events of a year: MLK/Super Bowl, March, Mother's Day, July 4, back to school/Labor Day, Veterans Day/Thanksgiving, Christmas/New Year, Valentine's/Presidents' Day. They end before the final windows start.
+- The final windows were already used for earlier choices (sections 4.1d–4.1j). They are now frozen: their scores are reported but never used to pick between models. The Kaggle window stays the leaderboard-comparable number.
+
+**Decision rule.** A challenger replaces the incumbent only if, over the 8 dev origins:
+1. it has a lower 12-level WRMSSE on at least **6 of 8** origins, and
+2. the mean paired difference (challenger − incumbent) is at most **−2 standard errors** (t ≤ −2; sd of the 8 differences / √8).
+
+Both must hold. Paired differences remove the shared difficulty of each window: some windows are harder for every model. Requiring both a consistent sign and a size relative to the noise guards against one big window carrying the result, and against many tiny wins.
+
+**Reporting.** Every results table shows per-origin WRMSSE, mean, sd, mean % better than sNaive, and the M5 winner reference (0.520 on the competition period, 39% better than sNaive there).
+
+**Example (final windows, report only).** Best ensemble vs ETS + weekly LightGBM: −0.008, +0.021 and −0.129 → mean −0.039, standard error 0.046, t = −0.85. On 3 windows this would not pass the rule: its average advantage comes mostly from one window.
+
+---
+
 ## References
 - Kaggle, *M5 Forecasting – Accuracy*: Data tab and competition overview.
 - Makridakis, Spiliotis & Assimakopoulos, *M5 Competitors' Guide* (2020).
 - Makridakis, Spiliotis & Assimakopoulos (2022). "The M5 competition: Background, organization, and implementation." *International Journal of Forecasting*, 38(4), 1325–1336.
 - Hewamalage, Montero-Manso, Bergmeir & Hyndman (2021). "A Look at the Evaluation Setup of the M5 Forecasting Competition." arXiv:2108.03588.
-
