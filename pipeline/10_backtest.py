@@ -153,7 +153,7 @@ def score(origins: list[date], models: list[str] | None) -> pd.DataFrame:
     known = all_models()
     for te in origins:
         todo = []
-        for m in (models or known):
+        for m in dict.fromkeys(models or known):   # unique, order kept
             p = path(ALIASES.get(m, m), te)
             if not p.exists():
                 continue
@@ -338,7 +338,7 @@ def main() -> None:
                   f"{te + timedelta(days=28)}", flush=True)
             for m in args.models:
                 ensure(m, te)
-            score([te], args.models + ["snaive"])
+            score([te], args.models)
     elif args.command == "status":
         assert args.models, "status needs the same --models as run"
         status(origins, args.models)
