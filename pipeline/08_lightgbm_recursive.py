@@ -130,7 +130,8 @@ def main() -> None:
                 ref = static.loc[step.index, SALES_FEATURES]
                 assert np.allclose(ref.to_numpy(float), step.to_numpy(float), equal_nan=True), \
                     f"{store}: fast feature build differs from the full build"
-            assert x.lag_0w.notna().mean() > 0.99, f"{store} day {h}: lag 1 missing"
+            assert x[x.days_since_launch >= 1].lag_0w.notna().mean() > 0.99, \
+                f"{store} day {h}: lag 1 missing"
             p = pd.DataFrame({"id": step.index.get_level_values("id"),
                               "date": step.index.get_level_values("date"),
                               "forecast": model.predict(x[features])})

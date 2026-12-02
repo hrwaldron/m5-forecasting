@@ -68,6 +68,8 @@ OUT_DIR = Path("data/forecasts")
 DEFAULT_TRAIN_END = date(2016, 4, 24)   # M5 validation phase; --train-end overrides
 HORIZON = 28
 SEASON = 7
+MIN_OBS = 14   # AutoETS fails below 8 points; shorter series (items launched days before the
+               # origin, common at 2015 origins) get the mean of their history instead
 
 
 def main() -> None:
@@ -151,6 +153,8 @@ def main() -> None:
                 ORDER BY a.id, a.date
             """).df()
 
+        n_obs = df.groupby("unique_id").y.transform("size")
+        short, df = df[n_obs < MIN_OBS], df[n_obs >= MIN_OBS]
         sf = StatsForecast(models=[AutoETS(season_length=SEASON)], freq="D", n_jobs=-1)
         sf.fit(df)
         fc = sf.predict(h=HORIZON)
@@ -168,8 +172,18 @@ def main() -> None:
         methods = [method_name(m.model_) for m in sf.fitted_[:, 0]]
         model_counts.update(methods)
         fc["ets_model"] = fc["unique_id"].map(dict(zip(sf.uids, methods)))
+        if len(short):
+            means = short.groupby("unique_id").y.mean()
+            days = pd.date_range(pd.Timestamp(TRAIN_END) + pd.Timedelta(days=1), periods=HORIZON)
+            fc_short = pd.DataFrame([(u, d, m) for u, m in means.items() for d in days],
+                                    columns=["unique_id", "ds", "AutoETS"])
+            fc_short["ets_model"] = f"MEAN(<{MIN_OBS} obs)"
+            fc = pd.concat([fc, fc_short], ignore_index=True)
+            model_counts[f"MEAN(<{MIN_OBS} obs)"] += len(means)
         parts.append(fc)
-        print(f"  {f.stem}: {df.unique_id.nunique():,} series in {time.time() - t:,.0f}s")
+        print(f"  {f.stem}: {df.unique_id.nunique():,} series"
+              + (f" + {short.unique_id.nunique():,} short (mean)" if len(short) else "")
+              + f" in {time.time() - t:,.0f}s")
 
     fc = pd.concat(parts, ignore_index=True)
     n_negative = int((fc["AutoETS"] < 0).sum())

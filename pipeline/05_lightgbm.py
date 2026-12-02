@@ -331,9 +331,12 @@ def main() -> None:
             test = df[(lead >= h_first) & (lead <= h_last)]
             fit = train[train.date < pd.Timestamp(VALID_START)]
             valid = train[train.date >= pd.Timestamp(VALID_START)]
-            # Every forecast row must have its most recent lag available
-            # (only new items without history may have NULLs).
-            assert test.lag_0w.notna().mean() > 0.99, f"{store} {tag}: lags missing in test rows"
+            # Every forecast row must have its most recent lag available, except items
+            # launched less than min_lag days before the target day (no sales that far back;
+            # common at 2015 origins, when many items were still being launched).
+            established = test.days_since_launch >= min_lag
+            assert test[established].lag_0w.notna().mean() > 0.99, \
+                f"{store} {tag}: lags missing in test rows"
 
             # 1. Early stopping on the last 28 training days -> number of trees.
             dfit = lgb.Dataset(fit[features], fit.y, categorical_feature=categorical)

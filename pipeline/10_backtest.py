@@ -23,6 +23,7 @@ Commands (run from the project root):
     uv run python pipeline/10_backtest.py score  --set dev
     uv run python pipeline/10_backtest.py report --set dev
     uv run python pipeline/10_backtest.py report --set dev --compare ens_best ens_new
+    uv run python pipeline/10_backtest.py status --set dev --models <same as run>   # progress, time left
 
 Output: data/metrics/backtest_scores.parquet  (setup, train_end, model, level, wrmsse)
 """
@@ -39,6 +40,7 @@ import duckdb
 import pandas as pd
 
 FC = Path("data/forecasts")
+LONG = "data/processed/m5_long/*.parquet"
 SCORES = Path("data/metrics/backtest_scores.parquet")
 LEVEL_FILE = Path("data/metrics/level_metrics.parquet")
 KAGGLE_END = date(2016, 4, 24)
@@ -90,14 +92,20 @@ def path(model: str, te: date) -> Path:
 
 
 def complete(p: Path) -> bool:
-    """The file exists and is a full forecast (a run cut off mid-write can leave a partial file)."""
+    """The file exists and is a full forecast: readable (a run cut off mid-write leaves a
+    file without a footer), all 28 target days, and every series that was on the shelf
+    at the origin. At 2015 origins, items launched later have no rows, so the total row
+    count is below 30,490 x 28 and differs between models."""
     if not p.exists():
         return False
     try:
-        rows, series = duckdb.execute(f"SELECT COUNT(*), COUNT(DISTINCT id) FROM '{p}'").fetchone()
+        days, series, te = duckdb.execute(
+            f"SELECT COUNT(DISTINCT target_date), COUNT(DISTINCT id), MAX(train_end) FROM '{p}'").fetchone()
+        on_shelf = duckdb.execute(
+            f"SELECT COUNT(DISTINCT id) FROM '{LONG}' WHERE date <= DATE '{te}'").fetchone()[0]
     except duckdb.Error:
         return False
-    return rows == 30_490 * 28 and series == 30_490
+    return days == 28 and series >= on_shelf
 
 
 def sh(cmd: list[str]) -> None:
@@ -220,9 +228,102 @@ def report(set_name: str, origins: list[date], compare: list[str] | None) -> Non
                   f"{'ADOPT ' + b if adopt else 'KEEP ' + a}")
 
 
+# Typical step durations in minutes (8 cores), used until measured ones exist.
+DEFAULT_MIN = {"lgbm_weekly": 120, "lgbm_recursive_ev": 45, "lgbm_recursive": 45, "ets_ev": 60,
+               "ets": 60, "lgbm": 40, "lgbm_weekly_ev": 120, "lgbm_weekly_x": 120}
+LOG = Path("data/logs/dev_backtest.log")
+# lines a model's script prints per finished unit, and how many units there are
+PROGRESS = {"05_lightgbm.py --weekly": (r"^  [A-Z]{2}_\d +w\d ", 40), "05_lightgbm.py": (r"^  [A-Z]{2}_\d +all ", 10),
+            "08_lightgbm_recursive.py": (r"^  [A-Z]{2}_\d: +\d+ trees", 10),
+            "04_ets.py": (r"^  [A-Z]{2}_\d: [\d,]+ series", 10)}
+
+
+def run_order(models: list[str]) -> list[str]:
+    """Models in the order `run` builds them (dependencies first), as ensure() does."""
+    order: list[str] = []
+
+    def visit(m: str) -> None:
+        m = ALIASES.get(m, m)
+        if m in POST:
+            visit(POST[m][1])
+        elif m in ENSEMBLES:
+            inputs, ref = ENSEMBLES[m]
+            for x in inputs + ([ref] if ref else []):
+                visit(x)
+        if m not in order:
+            order.append(m)
+    for m in ["snaive"] + models:
+        visit(m)
+    return order
+
+
+def status(origins: list[date], models: list[str]) -> None:
+    import re
+    import time
+    order = run_order(models)
+    now = time.time()
+    mtime = {(te, m): path(m, te).stat().st_mtime for te in origins for m in order if complete(path(m, te))}
+
+    # Measured step durations: gap between a file and the one built before it at the same origin.
+    measured: dict[str, list[float]] = {m: [] for m in order}
+    for te in origins:
+        for prev, m in zip(order, order[1:]):
+            if (te, prev) in mtime and (te, m) in mtime:
+                measured[m].append((mtime[te, m] - mtime[te, prev]) / 60)
+
+    def est(m: str) -> float:
+        default = DEFAULT_MIN.get(m, 1)
+        sane = sorted(d for d in measured[m] if 0 <= d <= 3 * default)   # drop gaps that include sleep
+        return sane[len(sane) // 2] if sane else default
+
+    print(f"{'origin':<12}" + "".join(f"{m[:14]:>16}" for m in order))
+    todo_min, current = 0.0, None
+    for te in origins:
+        cells = []
+        for m in order:
+            if (te, m) in mtime:
+                cells.append("done")
+            else:
+                cells.append("-")
+                if current is None:
+                    current = (te, m)
+                else:
+                    todo_min += est(m)
+        print(f"{te!s:<12}" + "".join(f"{c:>16}" for c in cells))
+    print("\nStep times used (minutes): " + ", ".join(f"{m} {est(m):.0f}" for m in order if est(m) >= 2))
+
+    if current is None:
+        print("\nAll origins done.")
+        return
+    te, m = current
+    # Progress of the running step from the log: finished stores / models since its command line.
+    cur_left, note = est(m), "no progress lines yet"
+    if LOG.exists():
+        lines = LOG.read_text(errors="replace").splitlines()
+        starts = [i for i, l in enumerate(lines) if l.startswith("  $ ")]
+        if starts:
+            cmd, started = lines[starts[-1]], LOG.stat().st_mtime
+            for key, (pat, total) in PROGRESS.items():
+                if key in cmd and (key != "05_lightgbm.py" or "--weekly" not in cmd):
+                    done = sum(1 for l in lines[starts[-1]:] if re.match(pat, l))
+                    prev_files = [mtime[te, x] for x in order if (te, x) in mtime]
+                    t0 = max(prev_files) if prev_files else None
+                    if t0 and done:
+                        elapsed = (now - t0) / 60
+                        cur_left = elapsed / done * (total - done)
+                        note = f"{done} of {total} units done in {elapsed:.0f} min"
+                    else:
+                        note = f"{done} of {total} units done"
+                    break
+    left = cur_left + todo_min
+    finish = time.strftime("%a %H:%M", time.localtime(now + 60 * left))
+    print(f"\nNow: {m} at origin {te} ({note})")
+    print(f"Estimated time left: {left / 60:.1f} hours  ->  about {finish}, if the PC stays awake")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["run", "score", "report"])
+    parser.add_argument("command", choices=["run", "score", "report", "status"])
     parser.add_argument("--set", choices=ORIGIN_SETS, default="dev")
     parser.add_argument("--models", nargs="+", default=None, help="for run/score (default: all known)")
     parser.add_argument("--compare", nargs=2, metavar=("INCUMBENT", "CHALLENGER"))
@@ -238,6 +339,9 @@ def main() -> None:
             for m in args.models:
                 ensure(m, te)
             score([te], args.models + ["snaive"])
+    elif args.command == "status":
+        assert args.models, "status needs the same --models as run"
+        status(origins, args.models)
     elif args.command == "score":
         score(origins, args.models)
     else:
