@@ -18,12 +18,8 @@ dependencies = [
     "statsforecast>=2.0.1",
 ]
 
-[project.scripts]
-m5-forecasting = "m5_forecasting:main"
-
-[build-system]
-requires = ["uv_build>=0.13.9,<0.14.0"]
-build-backend = "uv_build"
+[tool.uv]
+package = false   # a set of pipeline scripts, not an installable package
 
 [dependency-groups]
 dev = [
