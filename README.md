@@ -106,7 +106,7 @@ data/       raw, processed, forecasts, metrics (not in the repo)
 - Fix the recursive model's upward bias.
 - Calibrated prediction intervals (the M5 Uncertainty track's quantiles).
 - Explainability, and price / promotion what-if scenarios.
-- A scheduled pipeline (DuckDB + Airflow) with an AI-written weekly summary whose numbers are checked automatically.
+- A scheduled pipeline (DuckDB + Airflow) with an AI-written weekly summary whose numbers are checked automatically. It would run the two-model ensemble (recursive + direct LightGBM) without ETS: under the "not worse by more than 0.005" rule it matches the reported model and saves about an hour of compute per run.
 
 ## Note on tooling
 
