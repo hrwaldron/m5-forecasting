@@ -55,6 +55,9 @@ ORIGIN_SETS = {
 # A challenger replaces the incumbent only if, over the dev origins, both hold:
 MIN_WINS = 6      # lower WRMSSE on at least 6 of the 8 origins
 MAX_T = -2.0      # mean paired difference (challenger - incumbent) <= -2 standard errors
+MIN_GAIN = 0.005  # and that mean difference <= -0.005: real AND big enough to matter
+                  # (added 2026-12-03, docs section 7). A simpler/cheaper challenger may
+                  # instead pass as "not worse": mean difference <= +MIN_GAIN.
 
 # model -> (pipeline command after "uv run python", output file stem without the setup suffix)
 MODELS = {
@@ -223,9 +226,15 @@ def report(set_name: str, origins: list[date], compare: list[str] | None) -> Non
         elif n < len(origins):
             print(f"  Not all {len(origins)} origins scored: no decision yet.")
         else:
-            adopt = wins >= MIN_WINS and tstat <= MAX_T
-            print(f"  Rule: better on >= {MIN_WINS} of {len(origins)} AND t <= {MAX_T}  ->  "
-                  f"{'ADOPT ' + b if adopt else 'KEEP ' + a}")
+            real = wins >= MIN_WINS and tstat <= MAX_T
+            adopt = real and d.mean() <= -MIN_GAIN
+            print(f"  Rule: better on >= {MIN_WINS} of {len(origins)} AND t <= {MAX_T} "
+                  f"AND mean <= -{MIN_GAIN}  ->  {'ADOPT ' + b if adopt else 'KEEP ' + a}")
+            if real and not adopt:
+                print(f"  (real but below the minimum gain of {MIN_GAIN})")
+            if d.mean() <= MIN_GAIN:
+                print(f"  If {b} is simpler or cheaper: not worse by more than {MIN_GAIN}, "
+                      f"so it may replace {a}.")
 
 
 # Typical step durations in minutes (8 cores), used until measured ones exist.

@@ -325,7 +325,13 @@ Written on 2026-11-30, before any dev-origin result existed. Changing it later r
 1. it has a lower 12-level WRMSSE on at least **6 of 8** origins, and
 2. the mean paired difference (challenger − incumbent) is at most **−2 standard errors** (t ≤ −2; sd of the 8 differences / √8).
 
-Both must hold. Paired differences remove the shared difficulty of each window: some windows are harder for every model. Requiring both a consistent sign and a size relative to the noise guards against one big window carrying the result, and against many tiny wins.
+Both must hold. Paired differences remove the shared difficulty of each window: some windows are harder for every model. Requiring both a consistent sign and a size relative to the noise guards against one big window carrying the result, and against wins too small to tell apart from noise.
+
+**Amendment (2026-12-03): minimum effect size.** Conditions 1 and 2 test whether a difference is *real*, not whether it is *worth having*. A small but very consistent difference passes them: removing ETS from the ensemble (7.1) changes the score by only 0.001 (about 0.2%), yet t = −2.26 on 6 of 8 origins. From now on a challenger must also satisfy:
+
+3. the mean paired difference is at most **−0.005** (about 1% of the score), roughly a tenth of the window-to-window spread.
+
+A simpler or cheaper challenger may replace the incumbent when it is *not worse* by more than 0.005 (mean difference ≤ +0.005), since run time and maintenance count too. Added after the dev results in 7.1; decisions already made there are not revisited under it.
 
 **Reporting.** Every results table shows per-origin WRMSSE, mean, sd, mean % better than sNaive, and the M5 winner reference (0.520 on the competition period, 39% better than sNaive there).
 
@@ -359,7 +365,21 @@ Both must hold. Paired differences remove the shared difficulty of each window: 
 **Reading:**
 - **The lower mean is noise.** The challenger's 0.010 advantage is half a standard error. Picking by mean alone would have switched models for nothing.
 - **Stability.** The incumbent's sd across origins is half the challenger's (0.036 vs 0.077). The recursive and weekly models tend to fail in different windows, and averaging them smooths those failures out. In planning, a model that is never badly wrong is worth more than a slightly better average.
-- **ETS adds almost nothing to the incumbent** (0.621 vs 0.622 for recursive + weekly alone). A two-model ensemble would do as well and is simpler.
+- **ETS adds almost nothing to the incumbent** (0.621 vs 0.622 for recursive + weekly alone). The effect is consistent but tiny; see the ablation below.
+
+**Ablation: does ETS earn its place?** Incumbent with ETS vs the same ensemble without it (`ens_recev_dir`), 8 dev origins:
+- Per origin (with − without): +0.001, −0.003, −0.001, −0.002, −0.000, −0.001, +0.000, −0.003. Mean −0.0010, standard error 0.0005, t = −2.26; better with ETS on 6 of 8.
+- By level, averaged over the origins:
+
+  | Levels | With − without ETS |
+  |---|---|
+  | 1–9 (total → store × department) | 0.0000 (identical by construction) |
+  | 10 item | −0.0078 |
+  | 11 item × state | −0.0038 |
+  | 12 item × store | −0.0012 |
+
+- Middle-out reconciliation fixes every store × department total to the LightGBM average, so ETS can only change how that total is split across items. It splits it a little better, mostly visible in the item total across stores (level 10). Averaged over 12 levels, the gain is 0.001.
+- The original rule (conditions 1–2) says keep ETS. The effect is real but about 0.2% of the score, while ETS costs about 1 hour per origin. This case prompted the minimum-effect amendment in section 7. ETS stays in the reported model; in a production pipeline the two-model ensemble would be the sensible choice (not worse by more than 0.005, and much cheaper).
 - **The weekday lift (4.1h) does not hold up.** It helped on all three 2016 windows, but over the 8 dev origins it is level with plain ETS + holidays (0.704 vs 0.701). It is worst in the Christmas window (12-06: 0.957 vs 0.908), where the weekly pattern of the past year no longer applies. Its earlier gain was a selection effect from looking at too few windows.
 - **Recursive LightGBM** is the weakest model alone (16%) but useful in the ensemble. Its upward bias is still the clearest thing to fix.
 - **Every model beats sNaive at every origin.** sNaive is much worse in the holiday windows (06-21 with July 4, 11-08, 12-06), which inflates the "% better" figures there.
