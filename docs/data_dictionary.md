@@ -364,6 +364,26 @@ Both must hold. Paired differences remove the shared difficulty of each window: 
 - **Recursive LightGBM** is the weakest model alone (16%) but useful in the ensemble. Its upward bias is still the clearest thing to fix.
 - **Every model beats sNaive at every origin.** sNaive is much worse in the holiday windows (06-21 with July 4, 11-08, 12-06), which inflates the "% better" figures there.
 
+### 7.2 Final windows (report only, 2026-12-03)
+
+The model kept in 7.1 is scored once on the frozen final windows. These scores were not used for the decision.
+
+| Model | 02-28 | 03-27 | 04-24 (Kaggle) | Mean | SD | % better than sNaive |
+|---|---|---|---|---|---|---|
+| sNaive | 0.889 | 0.923 | 0.870 | 0.894 | 0.027 | — |
+| ETS + holidays | 0.708 | 0.690 | 0.709 | 0.702 | 0.011 | 21% |
+| ETS + holidays + weekday lift | 0.690 | 0.657 | 0.684 | 0.677 | 0.018 | 24% |
+| Recursive + holidays | 0.781 | 0.682 | 0.553 | 0.672 | 0.114 | 25% |
+| Weekly LightGBM | 0.640 | 0.525 | 0.665 | 0.610 | 0.075 | 32% |
+| Challenger: ETS ev wd + weekly, middle-out | 0.636 | **0.525** | 0.661 | 0.607 | 0.072 | 32% |
+| Recursive ev + weekly | 0.629 | 0.546 | 0.535 | 0.570 | 0.052 | 36% |
+| **Kept:** ETS ev + rec ev + weekly, middle-out | **0.628** | 0.546 | **0.532** | **0.569** | 0.052 | **36%** |
+| M5 winner (competition period) | | | 0.520 | | | 39% |
+
+- **Headline:** 0.532 on the Kaggle validation window. The M5 winner's 0.520 was scored on the competition's final 28 days, a different window, so the comparison is indicative only. Averaged over the three final windows the ensemble is 36% better than sNaive, against the winner's 39% on its own window.
+- **Agrees with the dev result.** The kept ensemble is ahead on 2 of 3 windows (t = 0.85 in its favour), and the two-model version without ETS scores almost the same (0.570 vs 0.569).
+- **Caveat:** these windows were used for choices before the protocol existed (4.1d–4.1j), so they are not a fully clean holdout. They lean towards the 2016 picks; the weekday lift, for example, looks better here (24% vs 21%) than on the 8 dev origins. The dev result in 7.1 is the one to trust for decisions.
+
 ---
 
 ## References
