@@ -215,6 +215,7 @@ AutoETS fits about 39% of series (mostly sparse items) without a weekly pattern 
 
 - ETS + holidays → + weekday lift: 0.709 → 0.684 (test), 0.690 → 0.657 (earlier), 0.708 → 0.690 (third). The gain is mostly at the aggregate levels; item level improves by under 0.005.
 - Inside the middle-out ensemble it changes nothing (0.532 / 0.546): levels 1–9 come from LightGBM, which already has the weekday shape.
+- **Not confirmed on the dev backtest (7.1):** over the 8 dev origins it is level with ETS + holidays (0.704 vs 0.701), and worse in the Christmas window. The gain above came from looking at too few windows.
 
 ### 4.1i Third window (holdout): train through 2016-02-28, score 2016-02-29 → 03-27
 
@@ -329,6 +330,39 @@ Both must hold. Paired differences remove the shared difficulty of each window: 
 **Reporting.** Every results table shows per-origin WRMSSE, mean, sd, mean % better than sNaive, and the M5 winner reference (0.520 on the competition period, 39% better than sNaive there).
 
 **Example (final windows, report only).** Best ensemble vs ETS + weekly LightGBM: −0.008, +0.021 and −0.129 → mean −0.039, standard error 0.046, t = −0.85. On 3 windows this would not pass the rule: its average advantage comes mostly from one window.
+
+**2015 origins: new items.** Some items launched within a year of a 2015 origin. This is expected, not a data error:
+- Their early lags are legitimately missing, so the lag checks in `05`/`08` cover only established items.
+- Series with fewer than 14 observations get a mean forecast instead of AutoETS, which needs at least 8 points to fit.
+- Forecast files cover the items on the shelf at the origin (e.g. 29,861 series at 2015-01-04), not all 30,490.
+
+### 7.1 Dev results (run 2026-12-01 → 12-03)
+
+12-level WRMSSE per dev origin (train end):
+
+| Model | 01-04 | 03-01 | 04-26 | 06-21 | 08-16 | 11-08 | 12-06 | 16-01-31 | Mean | SD | % better than sNaive |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| sNaive | 0.969 | 0.810 | 0.779 | 1.157 | 0.821 | 1.040 | 1.411 | 1.021 | 1.001 | 0.212 | — |
+| ETS + holidays | 0.676 | 0.647 | 0.570 | 0.739 | 0.684 | 0.661 | 0.908 | 0.724 | 0.701 | 0.098 | 29% |
+| ETS + holidays + weekday lift | 0.640 | 0.638 | 0.574 | 0.779 | 0.670 | 0.660 | 0.957 | 0.712 | 0.704 | 0.118 | 29% |
+| Recursive + holidays | 0.821 | 0.813 | 0.746 | 0.795 | 0.867 | 0.849 | 0.886 | 0.707 | 0.811 | 0.060 | 16% |
+| Weekly LightGBM | 0.671 | 0.544 | 0.490 | 0.673 | 0.545 | 0.647 | 0.641 | 0.698 | 0.614 | 0.076 | 38% |
+| Recursive ev + weekly | 0.605 | 0.632 | 0.549 | 0.662 | 0.610 | 0.635 | 0.658 | 0.624 | 0.622 | 0.036 | 36% |
+| **Incumbent:** ETS ev + rec ev + weekly, middle-out | 0.606 | 0.629 | 0.548 | 0.660 | 0.610 | 0.635 | 0.659 | 0.621 | 0.621 | **0.036** | 36% |
+| **Challenger:** ETS ev wd + weekly, middle-out | 0.669 | 0.538 | 0.488 | 0.671 | 0.541 | 0.646 | 0.639 | 0.694 | **0.611** | 0.077 | **38%** |
+| M5 winner (competition period) | | | | | | | | | 0.520 | | 39% |
+
+**Decision: keep the incumbent.**
+- Paired differences (challenger − incumbent): +0.063, −0.091, −0.060, +0.011, −0.069, +0.011, −0.020, +0.072.
+- Mean −0.010, standard error 0.021, t = −0.49; the challenger is better on 4 of 8 origins. The rule needs at least 6 of 8 and t ≤ −2, so neither condition holds.
+
+**Reading:**
+- **The lower mean is noise.** The challenger's 0.010 advantage is half a standard error. Picking by mean alone would have switched models for nothing.
+- **Stability.** The incumbent's sd across origins is half the challenger's (0.036 vs 0.077). The recursive and weekly models tend to fail in different windows, and averaging them smooths those failures out. In planning, a model that is never badly wrong is worth more than a slightly better average.
+- **ETS adds almost nothing to the incumbent** (0.621 vs 0.622 for recursive + weekly alone). A two-model ensemble would do as well and is simpler.
+- **The weekday lift (4.1h) does not hold up.** It helped on all three 2016 windows, but over the 8 dev origins it is level with plain ETS + holidays (0.704 vs 0.701). It is worst in the Christmas window (12-06: 0.957 vs 0.908), where the weekly pattern of the past year no longer applies. Its earlier gain was a selection effect from looking at too few windows.
+- **Recursive LightGBM** is the weakest model alone (16%) but useful in the ensemble. Its upward bias is still the clearest thing to fix.
+- **Every model beats sNaive at every origin.** sNaive is much worse in the holiday windows (06-21 with July 4, 11-08, 12-06), which inflates the "% better" figures there.
 
 ---
 
