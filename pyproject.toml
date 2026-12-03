@@ -1,7 +1,7 @@
 [project]
 name = "m5-forecasting"
 version = "0.1.0"
-description = "Add your description here"
+description = "Retail demand forecasting on Walmart M5: baselines, LightGBM, ensembles and a fixed backtest protocol"
 readme = "README.md"
 authors = [
     { name = "hrwaldron" }
