@@ -24,5 +24,6 @@ package = false   # a set of pipeline scripts, not an installable package
 [dependency-groups]
 dev = [
     "kaggle>=2.2.5",
+    "pip>=26.3",
     "six>=1.17.0",
 ]
